@@ -1111,12 +1111,8 @@ CANCELLED, LIMIT and OUT_OF_MEMORY from caller lookup or frame-base evaluation.
 Section fallback retains UNSUPPORTED over NOT_FOUND over NOT_IMPLEMENTED,
 unless another provider supplies a result or a hard failure.
 
-resolve_address ranks candidates across providers by symbol kind and smallest
-containing extent. get_func_at preserves the first answering provider, in
-PDB/DWARF/symtab order, so its function can differ where providers overlap.
-Use get_func_by_id(resolved_symbol.id) to bind displayed names to details.
-Folded ties are deterministic within each provider. This preserves existing
-answers and does not promise equality between the two selection policies.
+resolve_address and get_func_at select across providers with one rule; see
+"Cross-provider function selection" below.
 
 module_get_inline_by_id uses the standalone module base for call_line VAs.
 space_get_inline_by_id(space, mapping_id, inline_id, &frame) selects that mapping's
@@ -1153,3 +1149,21 @@ form of legacy demangle_name_ex; it adds no second demangling policy.
 | space_unwind_step | adapter_unwind_step_ex | Adapter locking plus PAC callback/stripping and negotiated result. |
 | module_get_inline_by_id | space_get_inline_by_id | Mapping ID selects call-site VAs; negotiated frame. |
 | Inline-origin identity | module_get_inline_instances, space_get_inline_instances | Complete lazy enumeration; deterministic entry/ID order, mapping-aware call sites. |
+
+### Cross-provider function selection
+
+Module and space `resolve_address`, `get_func_at` and their `_ex` forms rank
+provider candidates with one rule: symbol kind first (FUNCTION, THUNK,
+DATA/TLS, PUBLIC/other, LABEL), then the smallest actual range containing the
+address, then the smallest distance from that range's start. Exact ties keep
+the earlier provider in PDB, DWARF, symtab order. get_func_at ranks each
+provider's func_at answer (its best FUNCTION/THUNK at the address) with this
+rule, so whenever both succeed get_func_by_id(resolve_address(a).id) and
+get_func_at(a) describe the same function. When resolve_address returns a
+non-function (no provider has a function there), get_func_at returns NOT_FOUND.
+The winning provider's status is returned (E_AMBIGUOUS for folded FUNCTION
+ties within that provider). As for resolve_address, cancellation is polled
+before every provider, a hard provider error stops the query and clears the
+result, and soft failures keep the UNSUPPORTED > NOT_FOUND > NOT_IMPLEMENTED
+precedence. Before this change get_func_at returned the first answering
+provider, which could differ where providers overlapped.

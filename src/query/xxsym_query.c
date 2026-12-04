@@ -822,12 +822,71 @@ xxsym_status xxsym_module_next_step_line(xxsym_module *m, uint64_t rva, xxsym_li
     return module_next_step_line(m, rva, out, m ? m->info.load_base : 0);
 }
 
+/* Function lookup selects across providers with the resolve_address rule:
+ * symbol rank, then the smallest actual containing range (address_extent),
+ * then the smallest distance into it; exact ties keep the earlier provider
+ * (PDB, DWARF, symtab). A provider's func_at answers with the FUNCTION/THUNK
+ * record its resolve_address ranks first, so get_func_by_id of a resolved
+ * function ID and get_func_at name the same function whenever both succeed.
+ * Hard provider errors stop the query, as for resolve_address. */
 xxsym_status xxsym_module_get_func_at(xxsym_module *m, uint64_t rva, xxsym_func_info *out)
 {
+    size_t i;
+    bool found = false;
+    uint64_t best_size = UINT64_MAX;
+    uint64_t best_distance = UINT64_MAX;
+    xxsym_status result = XXSYM_E_NOT_IMPLEMENTED;
     if (!m || !out)
         return XXSYM_E_INVALID_ARGUMENT;
     memset(out, 0, sizeof(*out));
-    FIRST(func_at, rva, out);
+    for (i = 1; i < SOURCE_COUNT; ++i)
+    {
+        xxsym_backend *backend = &m->backends[i];
+        xxsym_func_info function;
+        xxsym_status status;
+        if (cancelled(m))
+        {
+            memset(out, 0, sizeof(*out));
+            return XXSYM_E_CANCELLED;
+        }
+        if (!backend->vtable || !backend->vtable->func_at)
+        {
+            continue;
+        }
+        memset(&function, 0, sizeof(function));
+        status = backend->vtable->func_at(backend->state, rva, &function);
+        if (status == XXSYM_OK || status == XXSYM_E_AMBIGUOUS)
+        {
+            uint64_t size;
+            uint64_t distance;
+            xxsym_status extent = address_extent(m, backend, &function.symbol, rva, &size, &distance);
+            if (extent != XXSYM_OK)
+            {
+                memset(out, 0, sizeof(*out));
+                return extent;
+            }
+            if (!found || rank_symbol(&function.symbol) < rank_symbol(&out->symbol) ||
+                (rank_symbol(&function.symbol) == rank_symbol(&out->symbol) &&
+                 (size < best_size || (size == best_size && distance < best_distance))))
+            {
+                *out = function;
+                result = status;
+                found = true;
+                best_size = size;
+                best_distance = distance;
+            }
+        }
+        else if (!soft(status))
+        {
+            memset(out, 0, sizeof(*out));
+            return status;
+        }
+        else if (!found)
+        {
+            result = fallback_status(result, status);
+        }
+    }
+    return result;
 }
 xxsym_status xxsym_module_get_func_by_id(xxsym_module *m, xxsym_symbol_id id, xxsym_func_info *out)
 {
