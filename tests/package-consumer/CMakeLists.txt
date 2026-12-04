@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.21)
+project(xxsymbols_package_consumer LANGUAGES C)
+enable_testing()
+get_filename_component(_task_root "${CMAKE_CURRENT_LIST_DIR}/../../../.." ABSOLUTE)
+find_package(xxsymbols CONFIG REQUIRED)
+foreach(kind static shared)
+    add_executable(consumer_${kind} "${CMAKE_CURRENT_LIST_DIR}/../test_session.c")
+    target_link_libraries(consumer_${kind} PRIVATE xxsymbols::xxsymbols_${kind})
+    get_target_property(_kind xxsymbols::xxsymbols_${kind} TYPE)
+    if((kind STREQUAL "static" AND NOT _kind STREQUAL "STATIC_LIBRARY") OR
+       (kind STREQUAL "shared" AND NOT _kind STREQUAL "SHARED_LIBRARY"))
+        message(FATAL_ERROR "Installed ${kind} target has wrong type: ${_kind}")
+    endif()
+    target_compile_definitions(consumer_${kind} PRIVATE
+        XXSYM_TEST_DATA="${_task_root}/CPDBRipper/tests/data"
+        XXSYM_TEST_DWARF="${_task_root}/build/symbols/session_fixture.o")
+    if(MSVC)
+        target_compile_options(consumer_${kind} PRIVATE /W4 /WX /utf-8)
+    endif()
+    if(WIN32)
+        add_custom_command(TARGET consumer_${kind} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:consumer_${kind}> $<TARGET_FILE_DIR:consumer_${kind}> COMMAND_EXPAND_LISTS)
+    endif()
+    add_test(NAME consumer_${kind} COMMAND consumer_${kind})
+endforeach()
