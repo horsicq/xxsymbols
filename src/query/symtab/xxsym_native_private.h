@@ -97,7 +97,19 @@ typedef struct xxsym_s_native
     /* Built-in discovery only: no backend-vtable or public ABI extension. */
     xxsym_status (*all_inline_instances)(struct xxsym_s_native *, const xxsym_query_filter *, xxsym_inline_instance_fn, void *);
     xxsym_status (*inline_origin)(struct xxsym_s_native *, xxsym_symbol_id, xxsym_symbol_id *, bool *, bool);
+    /* MIPS ABI facts from ELF e_flags / .MIPS.abiflags (xxsym_s_metadata).
+     * mips_cc is UNKNOWN for other machines; mips_fp64 marks o32 FR=1. */
+    xxsym_calling_convention mips_cc;
+    bool mips_fp64;
 } xxsym_s_native;
+
+/* MIPS ABI of an ELF image: e_flags EF_MIPS_ABI2/EF_MIPS_ABI and class.
+ * Returns UNKNOWN for non-MIPS input. */
+xxsym_calling_convention xxsym_s_elf_mips_cc(const uint8_t *, size_t);
+/* o32 FR=1: EF_MIPS_FP64 or .MIPS.abiflags fp_abi FP64/FP64A. */
+bool xxsym_s_elf_mips_fp64(const uint8_t *, size_t);
+/* Calling convention reported for functions of a MIPS module. */
+xxsym_calling_convention xxsym_s_mips_cc(const xxsym_s_native *);
 
 void *xxsym_s_pc_map_find(const xxsym_s_pc_map *, uint64_t);
 xxsym_status xxsym_s_pc_map_put(xxsym_s_pc_map *, uint64_t, void *);
@@ -180,4 +192,6 @@ xxsym_status xxsym_s_format(void *, xxsym_type_id, const char *, char **);
      xxsym_s_inline_frames,                                                                                                                \
      xxsym_s_inline_by_id,                                                                                                                 \
      xxsym_s_frame_func}
+/* Space mapping-selection PC (MIPS ISA-tagged return addresses). */
+uint64_t xxsym_space_return_lookup(const xxsym_space *, uint64_t, bool, xxsym_machine);
 #endif

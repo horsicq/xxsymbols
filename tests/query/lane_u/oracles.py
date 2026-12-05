@@ -5,13 +5,16 @@ import argparse
 import collections
 import concurrent.futures
 import json
+import os
 import pathlib
 import re
 import subprocess
 import struct
 
-GNU = pathlib.Path(r"C:\Qt\Tools\mingw1310_64\bin")
-DUMPBIN = pathlib.Path(r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\dumpbin.exe")
+# Oracle tools: environment overrides first, then the developer-machine defaults.
+GNU = pathlib.Path(os.environ.get("XXSYM_ORACLE_GNU_BIN") or r"C:\Qt\Tools\mingw1310_64\bin")
+DUMPBIN = pathlib.Path(os.environ.get("XXSYM_ORACLE_DUMPBIN") or r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\dumpbin.exe")
+LLVM_READOBJ = pathlib.Path(os.environ.get("XXSYM_ORACLE_LLVM_READOBJ") or r"F:\dev\llvm\22.1.8\bin\llvm-readobj.exe")
 
 def run(args):
     p = subprocess.run([str(x) for x in args], capture_output=True, timeout=120)
@@ -304,7 +307,7 @@ def compare_pe(item, exe, out):
             # dumpbin 14.44 masks the extended epilogue count to five bits,
             # then disassembles scope words as instructions. Independently
             # verify those records with LLVM rather than adopt that output.
-            status, llvm, llvm_err = run([r"F:\dev\llvm\22.1.8\bin\llvm-readobj.exe", "--unwind", path])
+            status, llvm, llvm_err = run([LLVM_READOBJ, "--unwind", path])
             (out / ("llvm-extended-" + ident + ".txt")).write_text(llvm + llvm_err, encoding="utf-8")
             if status:
                 errors.append("LLVM extended-header oracle failed: " + llvm_err)

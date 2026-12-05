@@ -8,6 +8,10 @@
 #include "xxfclib/formats/executable/dwarf/xx_dwarf_loclists.h"
 #include "xxfclib/formats/executable/elf/xx_query_debuglink.h"
 #include "xxfclib/formats/executable/macho/xx_query_uuid.h"
+#include "xxfclib/algo/deflate/xx_deflate.h"
+#include "xxfclib/algo/zstd/xx_zstd.h"
+#include "xxsym_dwarf_probe_private.h"
+#include <stdarg.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,8 +62,13 @@ typedef struct dw_state
     xxsym_s_pc_map die_records;    /* function DIE -> record index + 1 */
     xxsym_s_pc_map origin_records; /* inlined function DIE -> out-of-line record index + 1 */
     bool function_maps;
+    char **messages; /* owner only: one diagnostic per companion file */
+    char **message_keys; /* normalized path of each message (deduplication) */
+    size_t message_count, message_capacity;
+    struct dw_probe *probe; /* owner only, during open: split-DWARF probe cache */
 } dw_state;
 static void dw_packages_free(dw_state *);
+static void dw_probe_free(struct dw_probe *);
 static xxsym_status dw_merge_types(dw_state *);
 static xxsym_status dw_expr_register(dw_state *, uint32_t, const uint8_t *);
 
@@ -846,7 +855,7 @@ static xxsym_status dw_function(xxsym_s_native *native, xxsym_s_record *record)
     f.calling_convention = native->info.machine == XXSYM_MACHINE_X64     ? (s->windows_abi ? XXSYM_CC_WIN64 : XXSYM_CC_SYSV_AMD64)
                            : native->info.machine == XXSYM_MACHINE_ARM64 ? XXSYM_CC_AAPCS64
                            : native->info.machine == XXSYM_MACHINE_ARM32 ? XXSYM_CC_AAPCS
-                           : native->info.machine == XXSYM_MACHINE_MIPS32 || native->info.machine == XXSYM_MACHINE_MIPS64 ? XXSYM_CC_UNKNOWN
+                           : native->info.machine == XXSYM_MACHINE_MIPS32 || native->info.machine == XXSYM_MACHINE_MIPS64 ? xxsym_s_mips_cc(native)
                                                                          : XXSYM_CC_CDECL;
     if (dw_uint(s, d, XX_DW_AT_NORETURN, 0))
     {
@@ -1125,6 +1134,16 @@ static void dw_destroy(xxsym_s_native *native)
     xxsym_s_pc_map_free(&s->site_map);
     xxsym_s_pc_map_free(&s->die_records);
     xxsym_s_pc_map_free(&s->origin_records);
+    dw_probe_free(s->probe);
+    s->probe = NULL;
+    while (s->message_count)
+    {
+        --s->message_count;
+        xx_mem_free(s->messages[s->message_count]);
+        xx_mem_free(s->message_keys[s->message_count]);
+    }
+    xx_mem_free(s->messages);
+    xx_mem_free(s->message_keys);
 }
 
 static const char *dw_basename(const char *p)
@@ -1244,6 +1263,298 @@ static bool dw_split_kind(const xx_dwarf *reader)
            (unit->version >= 5 ? unit->unit_type == 5 : unit->unit_type == 1);
 }
 
+/* Diagnostics: at most one message per companion file, kept on the owning
+ * (primary) state and enumerated by xxsym_module_enum_diagnostics(). They
+ * never change answers. */
+#define DW_MAX_MESSAGES 256u
+static xxsym_status dw_note(dw_state *s, const char *path, const char *format, ...)
+{
+    dw_state *owner = s->package_owner ? s->package_owner : s;
+    size_t i, length = strlen(path), prefix, total, key_length;
+    int body;
+    char *text, *key_copy;
+    char key[4200];
+    va_list args;
+    if (length > SIZE_MAX - 16)
+        return XXSYM_OK;
+    /* One message per file: compare spelling-independent keys. */
+    if (!xxsym_dwarf_path_key(path, key, sizeof(key)))
+    {
+        if (length >= sizeof(key))
+            return XXSYM_OK;
+        memcpy(key, path, length + 1);
+    }
+    key_length = strlen(key);
+    for (i = 0; i < owner->message_count; i++)
+        if (!strcmp(owner->message_keys[i], key))
+            return XXSYM_OK;
+    if (owner->message_count >= DW_MAX_MESSAGES)
+        return XXSYM_OK;
+    prefix = length + 9; /* "DWARF: " + path + ": " */
+    va_start(args, format);
+    body = vsnprintf(NULL, 0, format, args);
+    va_end(args);
+    if (body < 0 || (size_t)body > SIZE_MAX - prefix - 1)
+        return XXSYM_OK;
+    total = prefix + (size_t)body + 1;
+    if (owner->message_count == owner->message_capacity)
+    {
+        size_t capacity = owner->message_capacity ? owner->message_capacity * 2 : 8;
+        char **grown = xx_mem_realloc(owner->messages, capacity * sizeof(*grown));
+        if (!grown)
+            return XXSYM_E_OUT_OF_MEMORY;
+        owner->messages = grown;
+        grown = xx_mem_realloc(owner->message_keys, capacity * sizeof(*grown));
+        if (!grown)
+            return XXSYM_E_OUT_OF_MEMORY;
+        owner->message_keys = grown;
+        owner->message_capacity = capacity;
+    }
+    text = xx_mem_alloc(total);
+    key_copy = text ? xx_mem_alloc(key_length + 1) : NULL;
+    if (!key_copy)
+    {
+        xx_mem_free(text);
+        return XXSYM_E_OUT_OF_MEMORY;
+    }
+    memcpy(key_copy, key, key_length + 1);
+    memcpy(text, "DWARF: ", 7);
+    memcpy(text + 7, path, length);
+    memcpy(text + 7 + length, ": ", 2);
+    va_start(args, format);
+    (void)vsnprintf(text + prefix, (size_t)body + 1, format, args);
+    va_end(args);
+    text[total - 1] = 0;
+    owner->messages[owner->message_count] = text;
+    owner->message_keys[owner->message_count++] = key_copy;
+    return XXSYM_OK;
+}
+
+/* Split-DWARF candidate probe cache, owned by the primary state for the
+ * duration of the open. 'F' entries are exact paths whose open failed
+ * with XXSYM_E_IO and that the file system then reports as not existing. 'D' entries count failed opens per directory; after
+ * DW_PROBE_LIST_AFTER of them the directory is listed once and a later
+ * candidate whose name the complete listing cannot contain is not opened.
+ * Every doubtful case (non-ASCII, special or 8.3 names, remote paths,
+ * incomplete listings) opens the candidate as before, so the search order
+ * and answers do not change; only provably failing opens are skipped. */
+#define DW_PROBE_LIST_AFTER 4u
+#define DW_PROBE_MAX_ENTRIES 65536u
+#ifndef DW_PROBE_CACHE
+#define DW_PROBE_CACHE(owner) ((void)(owner), true)
+#endif
+#ifndef DW_LIST_DIR
+#define DW_LIST_DIR xxsym_dwarf_list_dir
+#endif
+#ifndef DW_PATH_ABSENT
+#define DW_PATH_ABSENT xxsym_dwarf_path_absent
+#endif
+typedef struct dw_probe_entry
+{
+    char *key; /* kind byte + text */
+    size_t length;
+    uint32_t misses;
+    int state; /* D entries: 0 not listed yet, XXSYM_DWARF_DIR_LISTED or XXSYM_DWARF_DIR_UNKNOWN */
+    xxsym_dwarf_dir_names names;
+} dw_probe_entry;
+typedef struct dw_probe
+{
+    dw_probe_entry *slots;
+    size_t capacity, count;
+} dw_probe;
+
+static void dw_probe_free(dw_probe *p)
+{
+    size_t i;
+    if (!p)
+        return;
+    for (i = 0; i < p->capacity; i++)
+    {
+        xx_mem_free(p->slots[i].key);
+        xxsym_dwarf_dir_names_free(&p->slots[i].names);
+    }
+    xx_mem_free(p->slots);
+    xx_mem_free(p);
+}
+
+static size_t dw_probe_hash(char kind, const char *text, size_t length)
+{
+    uint64_t h = (UINT64_C(1469598103934665603) ^ (unsigned char)kind) * UINT64_C(1099511628211);
+    size_t i;
+    for (i = 0; i < length; i++)
+        h = (h ^ (unsigned char)text[i]) * UINT64_C(1099511628211);
+    return (size_t)(h ^ (h >> 32));
+}
+
+static dw_probe_entry *dw_probe_slot(dw_probe_entry *slots, size_t capacity, char kind, const char *text, size_t length)
+{
+    size_t mask = capacity - 1, i = dw_probe_hash(kind, text, length) & mask;
+    while (slots[i].key && !(slots[i].key[0] == kind && slots[i].length == length && !memcmp(slots[i].key + 1, text, length)))
+        i = (i + 1) & mask;
+    return &slots[i];
+}
+
+/* Entry for kind + text[0, length), created when create is set; *out stays
+ * NULL when absent or when the table is full (then nothing is cached). */
+static xxsym_status dw_probe_entry_get(dw_state *owner, char kind, const char *text, size_t length, bool create,
+                                       dw_probe_entry **out)
+{
+    dw_probe *p = owner->probe;
+    dw_probe_entry *e;
+    *out = NULL;
+    if (length > SIZE_MAX - 2)
+        return XXSYM_OK;
+    if (!p)
+    {
+        if (!create)
+            return XXSYM_OK;
+        p = xx_mem_calloc(1, sizeof(*p));
+        if (!p)
+            return XXSYM_E_OUT_OF_MEMORY;
+        owner->probe = p;
+    }
+    if (create && p->count < DW_PROBE_MAX_ENTRIES && (p->count + 1) * 2 > p->capacity)
+    {
+        size_t capacity = p->capacity ? p->capacity * 2 : 64, i;
+        dw_probe_entry *slots = xx_mem_calloc(capacity, sizeof(*slots));
+        if (!slots)
+            return XXSYM_E_OUT_OF_MEMORY;
+        for (i = 0; i < p->capacity; i++)
+            if (p->slots[i].key)
+                *dw_probe_slot(slots, capacity, p->slots[i].key[0], p->slots[i].key + 1, p->slots[i].length) = p->slots[i];
+        xx_mem_free(p->slots);
+        p->slots = slots;
+        p->capacity = capacity;
+    }
+    if (!p->capacity)
+        return XXSYM_OK;
+    e = dw_probe_slot(p->slots, p->capacity, kind, text, length);
+    if (e->key)
+    {
+        *out = e;
+        return XXSYM_OK;
+    }
+    if (!create || p->count >= DW_PROBE_MAX_ENTRIES)
+        return XXSYM_OK;
+    e->key = xx_mem_alloc(length + 2);
+    if (!e->key)
+        return XXSYM_E_OUT_OF_MEMORY;
+    e->key[0] = kind;
+    memcpy(e->key + 1, text, length);
+    e->key[length + 1] = 0;
+    e->length = length;
+    p->count++;
+    *out = e;
+    return XXSYM_OK;
+}
+
+/* File names a listing can rule out: printable ASCII without characters the
+ * Windows path parser treats specially, no 8.3 alias marker, no space, no
+ * trailing dot and no reserved device name. */
+static bool dw_probe_plain_name(const char *name)
+{
+    static const char *const devices[] = {"con", "prn", "aux", "nul", "conin$", "conout$", "clock$"};
+    size_t i, j, n = strlen(name), stem = n;
+    if (!n || n > 240 || name[n - 1] == '.')
+        return false;
+    for (i = 0; i < n; i++)
+    {
+        unsigned char c = (unsigned char)name[i];
+        if (c <= 0x20 || c > 0x7e || strchr(":*?\"<>|~", c))
+            return false;
+        if (c == '.' && stem == n)
+            stem = i;
+    }
+    for (i = 0; i < sizeof(devices) / sizeof(devices[0]); i++)
+    {
+        if (strlen(devices[i]) != stem)
+            continue;
+        for (j = 0; j < stem && (name[j] | 0x20) == devices[i][j]; j++) {}
+        if (j == stem)
+            return false;
+    }
+    if (stem == 4 && name[3] >= '0' && name[3] <= '9' &&
+        (((name[0] | 0x20) == 'c' && (name[1] | 0x20) == 'o' && (name[2] | 0x20) == 'm') ||
+         ((name[0] | 0x20) == 'l' && (name[1] | 0x20) == 'p' && (name[2] | 0x20) == 't')))
+        return false;
+    return true;
+}
+
+static xxsym_status dw_probe_skip(dw_state *owner, const char *path, bool *skip)
+{
+    dw_probe_entry *e;
+    size_t dir = xxsym_dwarf_dir_length(path);
+    xxsym_status st;
+    *skip = false;
+    /* Special, non-ASCII and remote candidates are never cached: always opened. */
+    if (!DW_PROBE_CACHE(owner) || !dw_probe_plain_name(path + dir) || !xxsym_s_local_path(path))
+        return XXSYM_OK;
+    st = dw_probe_entry_get(owner, 'F', path, strlen(path), false, &e);
+    if (st || e)
+    {
+        *skip = e != NULL;
+        return st;
+    }
+    st = dw_probe_entry_get(owner, 'D', path, dir, false, &e);
+    if (st || !e)
+        return st;
+    if (!e->state && e->misses >= DW_PROBE_LIST_AFTER)
+    {
+        char folder[2048];
+        int listed = XXSYM_DWARF_DIR_UNKNOWN;
+        if (dir < sizeof(folder))
+        {
+            memcpy(folder, path, dir);
+            folder[dir] = 0;
+            listed = DW_LIST_DIR(folder, &e->names);
+        }
+        if (listed == XXSYM_DWARF_DIR_NOMEM)
+            return XXSYM_E_OUT_OF_MEMORY;
+        e->state = listed;
+    }
+    if (e->state == XXSYM_DWARF_DIR_LISTED)
+        *skip = !xxsym_dwarf_dir_may_have(&e->names, path + dir);
+    return XXSYM_OK;
+}
+
+static xxsym_status dw_probe_miss(dw_state *owner, const char *path)
+{
+    dw_probe_entry *e;
+    size_t dir = xxsym_dwarf_dir_length(path);
+    xxsym_status st;
+    /* Only positively identified absence is cached (file or path not found);
+     * any other open failure (sharing violation, read error) is retried. */
+    if (!DW_PROBE_CACHE(owner) || !dw_probe_plain_name(path + dir) || !xxsym_s_local_path(path) || !DW_PATH_ABSENT(path))
+        return XXSYM_OK;
+    st = dw_probe_entry_get(owner, 'F', path, strlen(path), true, &e);
+    if (st)
+        return st;
+    st = dw_probe_entry_get(owner, 'D', path, dir, true, &e);
+    if (!st && e && e->misses < UINT32_MAX)
+        e->misses++;
+    return st;
+}
+
+/* The only split compile unit of a multi-unit loose .dwo whose DWO id is
+ * signature. Type units never match. NULL when none or several match. */
+static const xx_dwarf_unit *dw_loose_unit(const xx_dwarf *reader, uint64_t signature, uint64_t *matches)
+{
+    const xx_dwarf_unit *found = NULL;
+    uint64_t i, n = xx_dwarf_get_number_of_units(reader);
+    *matches = 0;
+    for (i = 0; i < n; i++)
+    {
+        const xx_dwarf_unit *unit = xx_dwarf_get_unit(reader, i);
+        const xx_dwarf_die *root = unit ? xx_dwarf_get_die(reader, unit->die_index) : NULL;
+        if (!unit || !root || unit->section != XX_DWARF_SECTION_INFO || root->tag != XX_DW_TAG_COMPILE_UNIT ||
+            !(unit->version >= 5 ? unit->unit_type == 5 : unit->unit_type == 1) || dw_unit_signature(reader, unit) != signature)
+            continue;
+        found = unit;
+        ++*matches;
+    }
+    return *matches == 1 ? found : NULL;
+}
+
 #include "xxsym_dwarf_dwp_private.h"
 
 static xxsym_status dw_split(dw_state *s, const xxsym_backend_input *input, const xxsym_module_options *options, uint64_t unit_index)
@@ -1258,6 +1569,7 @@ static xxsym_status dw_split(dw_state *s, const xxsym_backend_input *input, cons
     size_t attempt;
     uint64_t signature, address_base, ranges_base;
     xxsym_status pending = XXSYM_OK;
+    dw_state *owner = s->package_owner ? s->package_owner : s;
     skeleton = xx_dwarf_get_unit(s->dwarf, unit_index);
     if (!skeleton)
     {
@@ -1334,23 +1646,61 @@ static xxsym_status dw_split(dw_state *s, const xxsym_backend_input *input, cons
         {
             continue;
         }
+        if (!package)
+        {
+            bool skip;
+            status = dw_probe_skip(owner, path, &skip);
+            if (status)
+                return status;
+            if (skip)
+                continue; /* provably absent: the open would fail with XXSYM_E_IO */
+        }
         companion_input.kind = XXSYM_INPUT_FILE;
         companion_input.path = path;
         companion_input.parent_image = s->s.image ? s->s.image : input->image;
         xxsym_s_init(&companion, XXSYM_SOURCE_DWARF, options);
         status = package ? dw_dwp_reader(s, path, input, options, signature, &split)
                          : xxsym_s_input(&companion_input, options, &companion);
+        if (!package && status == XXSYM_E_IO)
+        {
+            xxsym_status noted = dw_probe_miss(owner, path);
+            if (noted)
+                status = noted;
+        }
         if (!status)
         {
+            /* A loose .dwo with several units (type units next to the
+             * compile unit) attaches its one matching split compile unit, as
+             * the package path selects one contribution; type units are not
+             * attached. A multi-unit file without exactly one match is
+             * reported once and skipped. */
+            const xx_dwarf_unit *only = NULL;
+            bool attach = false;
             if (!package)
             {
                 split = xx_dwarf_open_fat_slice_checked(companion.device, 0, NULL, &reader_status);
                 if (!split || !xx_dwarf_get_number_of_units(split))
                     status = reader_status == XX_DWARF_OPEN_OUT_OF_MEMORY ? XXSYM_E_OUT_OF_MEMORY : dw_failed_reader(companion.input_bytes, companion.input_size, options->fat_slice);
             }
-            if (!status && split && xx_dwarf_get_number_of_units(split) == 1 &&
-                dw_unit_signature(split, xx_dwarf_get_unit(split, 0)) == signature &&
-                dw_split_kind(split))
+            if (!status && split)
+            {
+                uint64_t units = xx_dwarf_get_number_of_units(split);
+                if (units == 1)
+                {
+                    attach = dw_unit_signature(split, xx_dwarf_get_unit(split, 0)) == signature && dw_split_kind(split);
+                }
+                else if (units > 1 && !package)
+                {
+                    uint64_t matches = 0;
+                    only = dw_loose_unit(split, signature, &matches);
+                    attach = only != NULL;
+                    if (!attach)
+                        status = dw_note(s, path, "split DWARF file with %llu units has %llu split compile units with DWO id "
+                                                  "0x%016llx (one is required); not attached",
+                                         (unsigned long long)units, (unsigned long long)matches, (unsigned long long)signature);
+                }
+            }
+            if (attach)
             {
                 xx_dwarf_section sections[XX_DWARF_SECTION_COUNT] = {{0}};
                 xx_dwarf_section_set set = {0};
@@ -1363,7 +1713,22 @@ static xxsym_status dw_split(dw_state *s, const xxsym_backend_input *input, cons
                                          id == XX_DWARF_SECTION_FRAME ||
                                          (id == XX_DWARF_SECTION_RANGES && !xx_dwarf_get_section_data(split, (uint32_t)id, NULL));
                     uint64_t size;
-                    const uint8_t *bytes = xx_dwarf_get_section_data(from_skeleton ? s->dwarf : split, (uint8_t)id, &size);
+                    const uint8_t *bytes;
+                    if (only && id == XX_DWARF_SECTION_TYPES)
+                        continue;
+                    bytes = xx_dwarf_get_section_data(from_skeleton ? s->dwarf : split, (uint8_t)id, &size);
+                    if (only && id == XX_DWARF_SECTION_INFO)
+                    {
+                        /* Present just the selected unit (header included). */
+                        uint64_t span = (only->offset_size == 8 ? 12u : 4u) + only->length;
+                        if (!bytes || span < only->length || only->offset > size || span > size - only->offset)
+                        {
+                            status = XXSYM_E_BAD_FORMAT;
+                            break;
+                        }
+                        bytes += only->offset;
+                        size = span;
+                    }
                     if (id == XX_DWARF_SECTION_ADDR)
                     {
                         if (address_base > size)
@@ -1923,6 +2288,8 @@ xxsym_status xxsym_dwarf_query_open(const xxsym_backend_input *in, const xxsym_m
             goto fail;
         }
     }
+    dw_probe_free(s->probe);
+    s->probe = NULL;
     out->vtable = &vtable;
     out->state = s;
     out->info = s->s.info;
@@ -1932,6 +2299,19 @@ xxsym_status xxsym_dwarf_query_open(const xxsym_backend_input *in, const xxsym_m
 fail:
     xxsym_s_close(s);
     return st;
+}
+
+/* Diagnostics of the DWARF provider (one per skipped companion file). */
+xxsym_status xxsym_module_enum_diagnostics(xxsym_module *module, xxsym_message_fn fn, void *user)
+{
+    const dw_state *s;
+    size_t i;
+    if (!module || !fn)
+        return XXSYM_E_INVALID_ARGUMENT;
+    s = xxsym_query_native_state(module, XXSYM_SOURCE_DWARF);
+    for (i = 0; s && i < s->message_count; i++)
+        fn(user, false, s->messages[i]);
+    return XXSYM_OK;
 }
 
 /* A section-qualified view must never guess after an unhandled relocation. */

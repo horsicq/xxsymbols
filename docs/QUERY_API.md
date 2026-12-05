@@ -657,8 +657,8 @@ and its unit kind is appropriate. Missing, mismatched or corrupt packages
 degrade to skeleton-only data; allocation failure and cancellation propagate.
 Packages larger than `max_input_bytes`, or exceeding the module's cumulative
 package-byte budget (also `max_input_bytes`), degrade to skeleton-only data.
-SHF_COMPRESSED package contributions are unsupported and follow the corrupt
-package fallback. v2 types/macinfo/macro and v5 macro columns, and unknown
+Compressed package sections (SHF_COMPRESSED zlib/zstd and GNU `.zdebug_*.dwo`)
+are decoded; see "Round 4 DWARF" below. v2 types/macinfo/macro and v5 macro columns, and unknown
 column IDs, are ignored because compile-unit queries do not consume them.
 Package contexts and section bytes are owned once by the module and shared by
 its CUs; a sorted signature index supports logarithmic lookup. Combined readers
@@ -669,16 +669,16 @@ copied while the temporary loose reader is alive.
 GNU DWARF-4 `.dwo` companions now attach using the root GNU DWO id (older
 versions retained only their skeletons). Accordingly, corrupt or oversized v4
 loose `.dwo` files now follow the same error policy as v5 loose companions
-above. A loose `.dwo` containing multiple units (including type units) is not
-attached: it leaves skeleton-only data, as before for v5.
+above. A loose `.dwo` containing multiple units (including type units)
+attaches its one matching split compile unit; see "Round 4 DWARF" below.
 
 Checked DWARF opens classify allocation failures using reader-owned sticky
 status, including private nested ELF allocation status. Allocations failed by
-caller progress/cancel callbacks do not change this status. zlib/zstd decoder
-internals expose only success/failure; their internal allocation failures can
-still be reported as malformed compressed data. Uncompressed package and loose
-open OOM sweeps cover every allocation with explicit OOM, leak-free cleanup
-and successful retry. GNU v4 `.debug_loc.dwo` kinds 0..3 are supported; GNU
+caller progress/cancel callbacks do not change this status. Compressed-section
+zlib/zstd decoders expose per-call status from their own allocation sites, so
+decoder allocation failures also return OUT_OF_MEMORY. Corrupt compressed data
+continues to return BAD_FORMAT. Compressed-section, uncompressed package and
+loose-open OOM sweeps verify explicit OOM, leak-free cleanup and successful retry. GNU v4 `.debug_loc.dwo` kinds 0..3 are supported; GNU
 defines no kind-4 offset-pair encoding (DWARF-5 offset pairs use `.debug_loclists`).
 
 
@@ -784,10 +784,8 @@ The shared MIPS register family is appended after ARM64_RA_SIGN_STATE (312):
 R0-R31 (313-344), LO (345), HI (346), FIR (347), PSR (348), F0-F31
 (349-380), FCSR (381), PC (382). Canonical GPR/FPR/HI/LO/PC widths are
 64 bits; MIPS32 mappings use 32-bit slices. FIR/PSR/FCSR are 32-bit.
-The o32 FR=1 / `-mfp64` mode can save full 64-bit FPRs; its DWARF mappings
-still expose 32-bit FPR slices, so full-width FR=1 recovery is not supported.
 ELF32 o64/EABI64 use the MIPS64 register/slot widths, with the same preserved
-register policy as n32; there is no separate ABI tag in the public API.
+register policy as n32; the ABI itself is reported as the calling convention.
 DWARF columns 0-31 are R0-R31, 32-63 are F0-F31, 64 is HI and 65 is LO.
 There is no DWARF or CodeView PC column. CodeView uses the CV_M4 register
 numbers and names, shared by CV_CFL_MIPS variants 16-24.
@@ -804,20 +802,74 @@ that source-line rule does not apply to R6 compact calls. The generic
 address-query `XXSYM_PC_RETURN_ADDRESS` convention remains its documented
 one-byte containment adjustment.
 
-Calling convention stays `XXSYM_CC_UNKNOWN`; no MIPS CC enumerators are
-added. o32 arguments use R4-R7; n32/n64 arguments use R4-R11; integer
-returns use R2/R3. The adapter exposes architectural GPR indices 0-31,
-including these argument/return sets, without guessing an ABI from pointer
-size. C++ `_Z` names use the existing automatic Itanium demangler.
+Functions of MIPS modules report `XXSYM_CC_MIPS_O32` (11), `_N32` (12),
+`_N64` (13), `_O64` (14) or `_EABI` (15), appended to
+`xxsym_calling_convention` in ABI 3, also for functions of split (.dwo)
+units, which take the convention from the image. DWARF and symtab take it from the ELF
+header: EF_MIPS_ABI EABI32/EABI64 (0x3000/0x4000) select EABI; otherwise
+ELFCLASS64 is n64, ELF32 with EF_MIPS_ABI2 is n32, EF_MIPS_ABI_O64 is o64
+and the rest o32. PE images and PDBs (MIPS32 only) report o32, the
+convention Windows NT/CE MIPS follows. `xxsym_adapter_cc_registers`
+returns the argument/return register sets keyed on the convention:
+o32/o64 integer arguments R4-R7 and FP arguments F12/F14; n32/n64 R4-R11
+and F12-F19; EABI R4-R11 and F12-F19 (even F12-F18 on MIPS32); integer
+returns R2/R3 and FP returns F0/F2, as machine-width slices. Other
+conventions return UNSUPPORTED. `xxsym_adapter_source_register` still maps
+architectural GPR indices 0-31 without guessing an ABI.
+C++ `_Z` names use the existing automatic Itanium demangler.
 DWARF register locations and CFI use the generated mappings. Scalar
 R_MIPS_32/R_MIPS_64 debug relocations are applied in either byte order,
 including n64's packed relocation fields. Nonzero r_ssym is ignored when
 type2/type3 are NONE. Compound n64 relocations are skipped, preserving other
 scalar relocations in the section. The DWARF reader exposes its unhandled
 relocation count; the existing CFI loader ABI has no diagnostic count output.
-MIPS PE
-`.pdata` unwind, DSP accumulators, MSA vectors, FP condition codes (fcc),
-and CP0 registers other than CodeView PSR are not yet supported.
+MIPS PE `.pdata` unwind and CP0 registers other than CodeView PSR are not
+supported.
+
+Round-4 registers follow MIPS_PC (382): DSP accumulators HI1 (383),
+LO1 (384), HI2 (385), LO2 (386), HI3 (387), LO3 (388) with DWARF 176-181
+(LLVM MipsRegisterInfo.td and GCC mips_dwarf_regno: ac<n> hi first, as
+HI=64/LO=65; machine-width slices); FP condition codes FCC0-FCC7 (389-396,
+1 bit); MSA vectors W0-W31 (397-428, 128 bits); MSA control registers
+MSAIR, MSACSR, MSAACCESS, MSASAVE, MSAMODIFY, MSAREQUEST, MSAMAP, MSAUNMAP
+(429-436, 32 bits). DSPControl has no DWARF number and is not added. FCC,
+W and MSA control registers have no DWARF or CodeView number: LLVM emits
+MSA vector locations as DWARF 32-63 (DW_OP_regx 32 for $w0), which
+continue to decode as F0-F31. W<n> is a separate 128-bit register whose low
+64 bits alias F<n> (FR=1); the canonical width of F0-F31 stays 64 bits, so
+a 128-bit MSA value at DWARF 32-63 is reported as the F register only.
+
+o32 FR=1 (`-mfp64`) is detected from EF_MIPS_FP64 (0x200) or the
+`.MIPS.abiflags` fp_abi FP64/FP64A (6/7; LLVM sets only abiflags). FPXX stays
+FR=0. In such modules DWARF locations DW_OP_reg/regx/breg 32-63 select the
+whole 64-bit F register (also for the caller module of a call-site value,
+which uses its own FP mode). In CFI, GCC and LLVM describe a saved 64-bit
+F<n> (n even) as two 32-bit halves, n (low word) and n+1 (high word; lower
+offset on big-endian). Only a complete pair of CFA_OFFSET halves at adjacent
+offsets in that order becomes one 64-bit CFA_OFFSET rule for F<n> at the
+8-byte slot start. Any other FPR column stays a 32-bit rule for the half it
+names: DWARF n is {F<n>, 0, 32}, an odd n+1 is {F<n>, 32, 32} (never F<n+1>).
+The unwinder then writes only those slices (the preserved full register is
+dropped); an UNDEFINED half leaves the whole register unavailable. Unwinding
+preserves even F20-F30 as 64-bit registers (odd FPRs are caller-saved in
+FR=1). These 64-bit and high-half MIPS32 FPR descriptors have no
+`xxsym_reg_to_dwarf` inverse (the MIPS32 table keeps 32-bit low slices).
+
+MIPS16e/microMIPS: function symbols with the ISA bit (bit 0, e.g. lld's
+.dynsym values for microMIPS) and line-table rows with the ISA bit (LLVM
+microMIPS line programs tag every address) are stored at the even
+instruction address; symbol sizes keep their extent. Plain address queries
+accept tagged or untagged PCs by containment. With `XXSYM_PC_RETURN_ADDRESS`
+on a MIPS module an odd PC first drops the ISA bit and then takes the
+one-byte adjustment, so a tagged return address next|1 selects the call or
+delay slot, not the following instruction. Space queries and space unwind
+steps first try that normalized address, (pc & ~1) - 1: when it lies in a MIPS
+mapping, that mapping is used, even at the exact mapping end and when another
+(MIPS or non-MIPS) mapping starts at pc & ~1. Otherwise the generic rule is
+unchanged (an odd return address one past a non-MIPS mapping selects the
+mapping at pc - 1). Unwinding already strips the tag. No MIPS16/microMIPS
+instruction decoding is done; FDEs or DWARF ranges/location lists with
+ISA-tagged addresses (not produced by LLVM) are not normalized.
 
 ## Registers and threading
 
@@ -1167,3 +1219,69 @@ before every provider, a hard provider error stops the query and clears the
 result, and soft failures keep the UNSUPPORTED > NOT_FOUND > NOT_IMPLEMENTED
 precedence. Before this change get_func_at returned the first answering
 provider, which could differ where providers overlapped.
+## Round 4 DWARF: compressed packages, diagnostics, type units, probe cache
+
+- Big-endian Mach-O: thin big-endian Mach-O images (`0xfeedface` stored
+  big-endian) with plain `__debug_*` or zlib-gnu `__zdebug_*` sections answer
+  symbols, lines and variable locations with `big_endian=true`. No current
+  toolchain emits such files; the tests synthesize PowerPC Mach-O executables
+  from linked big-endian PowerPC ELF DWARF (`tests/query/dwarf_r4/be_macho.py`).
+- Compressed `.dwp` sections: package sections with `SHF_COMPRESSED` (ELF
+  compression header, zlib or zstd) and GNU `.zdebug_<name>.dwo` sections
+  ("ZLIB" + big-endian size + zlib), including `.debug_cu_index`, are decoded
+  once per package with xxfclib's zlib/zstd decoders (the decoders the DWARF
+  reader uses for ordinary sections). Contribution offsets refer to the
+  decoded bytes. Decoded bytes are charged to the module's cumulative package
+  budget (`max_input_bytes`) before allocation; an over-budget package
+  degrades like an oversized one, a malformed stream like a corrupt one.
+  All decoding goes through one helper (`dw_dwp_decode`), which uses the
+  status-returning decoders: an allocation failure inside a decoder returns
+  `XXSYM_E_OUT_OF_MEMORY`; malformed data still degrades like a corrupt package.
+- Diagnostics: `xxsym_module_enum_diagnostics(module, fn, user)` reports, once
+  per file, a `.dwp` skipped because it exceeds `max_input_bytes`, the
+  package byte budget (including decoded bytes) or the record limit, a
+  corrupt package or package contribution, and a loose multi-unit `.dwo`
+  without exactly one matching split compile unit. Messages start with
+  `DWARF: <path>: `; `fn` receives `error=false`. Deduplication uses a
+  spelling-independent key of the path (Windows: full path, `\` separators,
+  ASCII case folded; POSIX: repeated `/` and `/./` collapsed), so one file
+  reached through differently spelled candidates reports once. File identity
+  (hard links, symbolic links) is not compared. At most 256 messages are
+  kept. They do not change answers. Modules without an attached DWARF
+  provider report none. The query options have no message callback (their
+  layout is unchanged), so the messages are retrieved after open.
+- Loose `.dwo` files with type units: when a loose file holds several units,
+  the provider attaches the single split compile unit (DWARF 5 unit type 5,
+  or a DWARF 4 compile unit) whose DWO id matches the skeleton, exactly like
+  a package contribution: only that unit's `.debug_info.dwo` bytes are used,
+  type units (`.debug_types.dwo` or DWARF 5 type units) are not attached, and
+  other sections are used as before. Single-unit files keep the previous
+  path unchanged. No match or several matches: one diagnostic, skeleton-only
+  data, and the search continues.
+- Probe cache: during one module open, a loose `.dwo` candidate path whose
+  open failed and that the file system then positively reports as missing
+  (Windows file/path not found, POSIX `ENOENT`/`ENOTDIR`) is not opened again;
+  any other failure (sharing violation, access denied, read error) is retried
+  by later candidates. After four such proven misses in one directory, that
+  directory is listed once. A later candidate whose file name the complete
+  listing cannot contain (ASCII case-insensitive comparison, so
+  case-insensitive file systems are covered) is not opened. Directory
+  separators are platform-specific: `/` and `\` on Windows, only `/` on POSIX
+  (where a backslash is part of a file name). On Windows the listed directory
+  and the absence check use the input loader's path preparation (the full
+  path, in the extended `\\?\` form beyond the legacy length limit), so long
+  absolute paths and short relative paths under a long current directory are
+  interpreted exactly as the open would interpret them; a path that cannot be
+  prepared that way is not excluded. Candidates with non-ASCII, special,
+  8.3-alias (`~`), device or space-containing names, and remote paths bypass
+  every cache (the exact-path cache too) and are opened as before; so are
+  directories with non-ASCII entries and incomplete or failed listings. The
+  candidate order is unchanged, so a loose `.dwo` that exists when its
+  directory is listed still wins over a package. Allocation failure while
+  listing is reported as `XXSYM_E_OUT_OF_MEMORY`.
+- Snapshot semantics: a directory listing is a snapshot valid for the
+  duration of ONE module open. A companion created (or a directory symlink or
+  junction retargeted) after its directory was listed may be missed by that
+  open, which then uses the package or skeleton-only data for that unit.
+  Opening the module again takes new listings and picks the companion up.
+  Nothing is cached across opens.

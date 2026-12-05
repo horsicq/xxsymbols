@@ -85,6 +85,7 @@ typedef struct xu_provider
     xx_ms_pdb_addr_map *map;
     xx_ms_pdb_frame_info frames;
     xxsym_module_info meta;
+    bool mips_fp64;
     xu_record *records;
     /* Lookup index over records: a sorted run (by start, then seq, with
      * running maximum end) plus a small unsorted run of the newest records.
@@ -224,6 +225,7 @@ static xu_record *xu_new_record(xu_provider *p)
         r->address_size = p->meta.address_size;
         r->big_endian = p->meta.big_endian;
         r->preferred_base = p->meta.preferred_base;
+        r->mips_fp64 = p->mips_fp64;
         r->info.struct_size = sizeof(r->info);
         r->info.machine = p->meta.machine;
         r->info.provider_data = r;
@@ -455,6 +457,89 @@ static bool xu_cfi_key_b(const xx_qcfi_index *idx, const xx_qcfi_cie *cie)
     return false;
 }
 
+static bool xu_mips_fpr(xxsym_reg_desc d)
+{
+    return d.reg >= XXSYM_REG_MIPS_F0 && d.reg <= XXSYM_REG_MIPS_F31 && !d.bit_offset;
+}
+
+/* FR=1 view of one legacy 32-bit FPR column: DWARF 32+n names the low word
+ * of the 64-bit register n (n even) or, for odd n, the high word of n-1. */
+static xxsym_reg_desc xu_mips_fp64_half(xxsym_reg_desc d)
+{
+    unsigned n = (unsigned)(d.reg - XXSYM_REG_MIPS_F0);
+    d.reg = (xxsym_reg)(XXSYM_REG_MIPS_F0 + (n & ~1u));
+    d.bit_offset = (uint16_t)((n & 1u) ? 32u : 0u);
+    d.bit_width = 32;
+    return d;
+}
+
+/* o32 FR=1 (-mfp64): FPRs are 64 bits wide. GCC and LLVM describe a saved
+ * 64-bit FPR n (even) as two 32-bit CFA_OFFSET halves: DWARF n names the low
+ * word and n+1 the high word (at the lower offset on big-endian). Only such a
+ * complete, adjacent pair proves the whole register and becomes one 64-bit
+ * rule at the 8-byte slot start. Every other FPR column stays a 32-bit rule
+ * for the half it names ({n, 0, 32} or {n-1, 32, 32}); the executor then
+ * reports only that slice (an UNDEFINED half drops the whole register). */
+static void xu_mips_fp64_rules(xu_record *r, bool big)
+{
+    bool removed[XX_QCFI_REGISTERS];
+    bool merged[XX_QCFI_REGISTERS];
+    size_t i, j, k = 0;
+    memset(removed, 0, sizeof(removed));
+    memset(merged, 0, sizeof(merged));
+    for (i = 0; i < r->info.rule_count; ++i)
+    {
+        xxsym_unwind_rule *t = &r->rules[i];
+        if (removed[i] || !xu_mips_fpr(t->target) || t->target.bit_width != 32 ||
+            t->kind != XXSYM_RULE_CFA_OFFSET || ((unsigned)(t->target.reg - XXSYM_REG_MIPS_F0) & 1u))
+        {
+            continue;
+        }
+        for (j = 0; j < r->info.rule_count; ++j)
+        {
+            const xxsym_unwind_rule *h = &r->rules[j];
+            if (j != i && !removed[j] && h->kind == XXSYM_RULE_CFA_OFFSET && !h->target.bit_offset &&
+                h->target.bit_width == 32 && h->target.reg == (xxsym_reg)(t->target.reg + 1) &&
+                (big ? t->offset >= INT64_MIN + 4 && h->offset == t->offset - 4
+                     : t->offset <= INT64_MAX - 4 && h->offset == t->offset + 4))
+            {
+                if (big)
+                {
+                    t->offset = h->offset;
+                }
+                removed[j] = true;
+                merged[i] = true;
+                break;
+            }
+        }
+    }
+    for (i = 0; i < r->info.rule_count; ++i)
+    {
+        if (removed[i])
+        {
+            continue;
+        }
+        if (merged[i])
+        {
+            r->rules[i].target.bit_width = 64;
+        }
+        else
+        {
+            if (xu_mips_fpr(r->rules[i].target) && r->rules[i].target.bit_width == 32)
+            {
+                r->rules[i].target = xu_mips_fp64_half(r->rules[i].target);
+            }
+            if (r->rules[i].kind == XXSYM_RULE_REGISTER && xu_mips_fpr(r->rules[i].source) &&
+                r->rules[i].source.bit_width == 32)
+            {
+                r->rules[i].source = xu_mips_fp64_half(r->rules[i].source);
+            }
+        }
+        r->rules[k++] = r->rules[i];
+    }
+    r->info.rule_count = k;
+}
+
 static xxsym_status xu_cfi_info(xu_provider *p, unsigned slot, size_t fi, uint64_t pc, xxsym_unwind_info *out)
 {
     xx_qcfi_index *idx = &p->cfi[slot];
@@ -577,6 +662,10 @@ static xxsym_status xu_cfi_info(xu_provider *p, unsigned slot, size_t fi, uint64
             }
             ++r->info.rule_count;
         }
+    }
+    if (p->mips_fp64 && p->meta.machine == XXSYM_MACHINE_MIPS32)
+    {
+        xu_mips_fp64_rules(r, p->meta.big_endian);
     }
     r->info.rules = r->rules;
     r->info.params_size = row->args_size;
@@ -1349,6 +1438,7 @@ static xxsym_status xu_open_elf(xu_provider *p)
         p->meta.machine = XXSYM_MACHINE_MIPS64;
     }
     p->meta.big_endian = e->data_encoding == 2;
+    p->mips_fp64 = p->meta.machine == XXSYM_MACHINE_MIPS32 && xxsym_s_elf_mips_fp64(p->bytes, p->size);
     if (e->section_header_count > p->max_records)
     {
         status = XXSYM_E_LIMIT;

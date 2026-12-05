@@ -552,6 +552,13 @@ xxsym_status xxsym_s_add_symbol(xxsym_s_native *s, const char *name, uint32_t ki
     {
         return XXSYM_E_BAD_FORMAT;
     }
+    if ((s->info.machine == XXSYM_MACHINE_MIPS32 || s->info.machine == XXSYM_MACHINE_MIPS64) &&
+        (kind & (XXSYM_SYM_FUNCTION | XXSYM_SYM_THUNK)) && (rva & 1))
+    {
+        /* MIPS16e/microMIPS ISA bit (e.g. .dynsym values): code addresses
+         * are reported without it; the size keeps the same extent. */
+        rva &= ~UINT64_C(1);
+    }
     if (s->count >= s->options.max_records)
     {
         return XXSYM_E_LIMIT;
@@ -593,6 +600,7 @@ xxsym_status xxsym_s_add_symbol(xxsym_s_native *s, const char *name, uint32_t ki
     r->function.struct_size = sizeof(r->function);
     r->function.symbol = r->symbol;
     r->function.entry_rva = rva;
+    r->function.calling_convention = xxsym_s_mips_cc(s);
     if (kind & (XXSYM_SYM_FUNCTION | XXSYM_SYM_THUNK))
     {
         xxsym_range *range = (xxsym_range *)xx_arena_alloc(&s->arena, sizeof(*range));
@@ -644,7 +652,19 @@ xxsym_status xxsym_s_add_line(xxsym_s_native *s, const xxsym_line_info *line)
         s->lines = p;
         s->line_capacity = cap;
     }
-    s->lines[s->line_count++] = *line;
+    s->lines[s->line_count] = *line;
+    if ((s->info.machine == XXSYM_MACHINE_MIPS32 || s->info.machine == XXSYM_MACHINE_MIPS64) &&
+        (line->range.start_rva & 1))
+    {
+        /* LLVM microMIPS line programs carry the ISA bit in every address;
+         * rows are kept at instruction (even) addresses. */
+        xxsym_line_info *row = &s->lines[s->line_count];
+        row->range.start_rva &= ~UINT64_C(1);
+        row->range.end_rva &= ~UINT64_C(1);
+        row->start_va &= ~UINT64_C(1);
+        row->end_va &= ~UINT64_C(1);
+    }
+    s->line_count++;
     return XXSYM_OK;
 }
 

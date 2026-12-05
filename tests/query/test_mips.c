@@ -53,6 +53,13 @@ static xxsym_status read_mem(void *user, uint64_t address, void *bytes, size_t s
     return XXSYM_OK;
 }
 
+/* o32 for MIPS32; n64/n32 by address size (these fixtures have no o64/EABI). */
+static xxsym_calling_convention expected_cc(const xxsym_module_info *info)
+{
+    return info->machine==XXSYM_MACHINE_MIPS32?XXSYM_CC_MIPS_O32:
+           info->address_size==8?XXSYM_CC_MIPS_N64:XXSYM_CC_MIPS_N32;
+}
+
 static int partial_cfa(void)
 {
     unsigned mode;
@@ -98,8 +105,8 @@ static int variables(xxsym_module *module, xxsym_machine machine)
     size_t i;
     unsigned seen=0;
     CHECK(xxsym_module_get_func_at(module,0x1014,&function)==XXSYM_OK);
-    CHECK(function.calling_convention==XXSYM_CC_UNKNOWN && function.variable_count==13);
     CHECK(xxsym_module_get_info(module,&module_info)==XXSYM_OK);
+    CHECK(function.calling_convention==expected_cc(&module_info) && function.variable_count==13);
     values.big=module_info.big_endian;
     for (i=0;i<383;++i) values.regs[i]=(machine==XXSYM_MACHINE_MIPS64?UINT64_C(0x1234567800000000):0) | (0x1000+i);
     eval.struct_size=sizeof(eval);
@@ -148,7 +155,7 @@ static int variables(xxsym_module *module, xxsym_machine machine)
     return 0;
 }
 
-static int traces(xxsym_module *module, const char *path, xxsym_machine machine, bool big, size_t *states)
+static int traces(xxsym_module *module, const char *path, xxsym_machine machine, bool big, bool fr1, size_t *states)
 {
     FILE *file=fopen(path,"r");
     char line[8192];
@@ -254,9 +261,12 @@ static int traces(xxsym_module *module, const char *path, xxsym_machine machine,
             CHECK(out.written[XXSYM_REG_MIPS_R30] && out.regs[XXSYM_REG_MIPS_R30]==expected[XXSYM_REG_MIPS_R30]);
             if (machine==XXSYM_MACHINE_MIPS64) CHECK(out.written[XXSYM_REG_MIPS_R28] && out.regs[XXSYM_REG_MIPS_R28]==expected[XXSYM_REG_MIPS_R28]);
             else if (!explicit_rule[XXSYM_REG_MIPS_R28]) CHECK(!out.written[XXSYM_REG_MIPS_R28]);
+            /* o32 FR=1 (MIPS32r6 objects carry .MIPS.abiflags FP64) preserves
+             * only the even 64-bit f20-f30. */
             for (i=machine==XXSYM_MACHINE_MIPS64 && module_info.address_size==8?24u:20u;i<32;
-                 i+=machine==XXSYM_MACHINE_MIPS64 && module_info.address_size==4?2u:1u)
+                 i+=(machine==XXSYM_MACHINE_MIPS64 && module_info.address_size==4) || fr1?2u:1u)
                 CHECK(out.written[XXSYM_REG_MIPS_F0+i] && out.regs[XXSYM_REG_MIPS_F0+i]==expected[XXSYM_REG_MIPS_F0+i]);
+            if (fr1) for (i=21;i<32;i+=2) CHECK(explicit_rule[XXSYM_REG_MIPS_F0+i] || !out.written[XXSYM_REG_MIPS_F0+i]);
             ++*states;
         }
     }
@@ -285,7 +295,7 @@ static int compiled_variables(xxsym_module *module, xxsym_machine machine, const
         CHECK(xxsym_module_get_func_at(module,pc,&function)==XXSYM_OK);
         for (i=0;i<functions && seen[i]!=function.symbol.id;++i) {}
         if (i<functions) continue;
-        CHECK(functions<8 && function.calling_convention==XXSYM_CC_UNKNOWN);
+        CHECK(functions<8 && function.calling_convention==expected_cc(&info));
         seen[functions++]=function.symbol.id;
         for (i=0;i<function.variable_count;++i) {
             const xxsym_variable *v=&function.variables[i];
@@ -363,7 +373,8 @@ int main(int argc, char **argv)
             if (argc==8) CHECK(compiled_variables(module,machine,argv[2],argv[7])==0);
             else CHECK(variables(module,machine)==0);
         }
-        if (source==5) CHECK(traces(module,argv[2],machine,big!=0,&states)==0);
+        /* The unwind-only fixtures are Release 6 objects; MIPS32r6 is FR=1. */
+        if (source==5) CHECK(traces(module,argv[2],machine,big!=0,argc==7 && machine==XXSYM_MACHINE_MIPS32,&states)==0);
         CHECK(xxsym_module_release(module)==XXSYM_OK);
     }
     printf("MIPS_%s_OK: machine=%u address_size=%u big_endian=%u states=%zu\n",argc==8?"COMPILED":"MODEL",(unsigned)machine,size,big,states);

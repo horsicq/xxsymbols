@@ -763,7 +763,7 @@ static xxsym_status pdb_function(xxsym_s_native *native, xxsym_s_record *record)
         }
         if (native->info.machine == XXSYM_MACHINE_MIPS32 || native->info.machine == XXSYM_MACHINE_MIPS64)
         {
-            f.calling_convention = XXSYM_CC_UNKNOWN;
+            f.calling_convention = xxsym_s_mips_cc(native);
         }
         else if (native->info.machine == XXSYM_MACHINE_X64)
         {

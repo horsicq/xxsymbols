@@ -111,6 +111,8 @@ static xxsym_status dw_split_multi(dw_state *s, const xxsym_backend_input *input
         }
         xxsym_s_init(&part->s, XXSYM_SOURCE_DWARF, options);
         part->s.info = s->s.info;
+        part->s.mips_cc = s->s.mips_cc; /* ABI facts the unit header cannot give */
+        part->s.mips_fp64 = s->s.mips_fp64;
         part->s.destroy = dw_destroy;
         part->s.build_types = dw_build_types;
         part->s.build_function = dw_function;

@@ -293,11 +293,12 @@ static xxsym_status xu_preserve(xu_exec *e)
             s = xu_preserve_one(e, xu_reg((xxsym_reg)(XXSYM_REG_MIPS_R0 + i), bits));
             if (s != XXSYM_OK) return s;
         }
-        /* n32 preserves even f20-f30; n64 preserves f24-f31. */
+        /* n32 preserves even f20-f30; n64 preserves f24-f31; o32 FR=1
+         * (-mfp64) preserves the 64-bit even registers f20-f30. */
         for (i = e->machine == XXSYM_MACHINE_MIPS64 && e->width == 8 ? 24u : 20u; i <= 31;
-             i += e->machine == XXSYM_MACHINE_MIPS64 && e->width == 4 ? 2u : 1u)
+             i += (e->machine == XXSYM_MACHINE_MIPS64 && e->width == 4) || e->mips_fp64 ? 2u : 1u)
         {
-            s = xu_preserve_one(e, xu_reg((xxsym_reg)(XXSYM_REG_MIPS_F0 + i), bits));
+            s = xu_preserve_one(e, xu_reg((xxsym_reg)(XXSYM_REG_MIPS_F0 + i), e->mips_fp64 ? 64u : bits));
             if (s != XXSYM_OK) return s;
         }
     }
@@ -445,6 +446,24 @@ static xxsym_status xu_execute_cfi(xu_exec *e, const xxsym_unwind_info *u, uint6
         if (ra || xu_equal(r->target, xu_sp(e->machine)))
         {
             xu_put(b, (unsigned)n, e->big_endian, xu_address(e, xu_uint(b, (unsigned)n, e->big_endian)));
+        }
+        if (e->mips_fp64 && r->target.reg >= XXSYM_REG_MIPS_F0 && r->target.reg <= XXSYM_REG_MIPS_F31 &&
+            r->target.bit_width < 64)
+        {
+            /* FR=1 half recovered alone: the preserved full register is not
+             * the caller's value any more; only the recovered slice is. */
+            size_t j = 0;
+            while (j < e->count)
+            {
+                if (e->values[j].reg.reg == r->target.reg && e->values[j].reg.bit_width == 64)
+                {
+                    e->values[j] = e->values[--e->count];
+                }
+                else
+                {
+                    ++j;
+                }
+            }
         }
         s = xu_stage(e, r->target, b, n);
         if (s != XXSYM_OK)
@@ -649,6 +668,7 @@ static xxsym_status xu_step(xxsym_module *m, const xxsym_unwind_context *c, xxsy
     if (r && r->magic == XU_MAGIC)
     {
         e->record = r;
+        e->mips_fp64 = r->mips_fp64 && e->machine == XXSYM_MACHINE_MIPS32;
         if (r->cfi_cost > e->operations)
         {
             s = XXSYM_E_LIMIT;
@@ -856,15 +876,7 @@ xxsym_status xxsym_space_unwind_step_ex(xxsym_space *space, const xxsym_unwind_c
     {
         return XXSYM_E_INVALID_ARGUMENT;
     }
-    lookup = c->context.pc;
-    if (c->context.input.machine == XXSYM_MACHINE_ARM32)
-    {
-        lookup &= ~UINT64_C(1);
-    }
-    if (c->context.pc_is_return_address && lookup)
-    {
-        --lookup;
-    }
+    lookup = xxsym_space_return_lookup(space, c->context.pc, c->context.pc_is_return_address, c->context.input.machine);
     s = xxsym_space_find_module(space, lookup, &map);
     if (s != XXSYM_OK)
     {

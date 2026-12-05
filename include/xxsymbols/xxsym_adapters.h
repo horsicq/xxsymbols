@@ -186,6 +186,18 @@ XXSYM_API xxsym_status xxsym_name_cache_get_sized(xxsym_name_cache *, const char
 XXSYM_API xxsym_status xxsym_adapter_handle_event_sized(xxsym_adapter *, const xxsym_adapter_event_ex *, uint32_t *);
 XXSYM_API xxsym_status xxsym_function_view_variable_sized(const xxsym_function_view *, size_t, const xxsym_binding_context_ex *, xxsym_variable_binding_ex *);
 XXSYM_API xxsym_status xxsym_adapter_analyze_sized(xxsym_module *, const xxsym_query_filter *, xxsym_symbol_fn, xxsym_function_fn, void *, xxsym_analysis_counts_ex *);
+/* Argument/return register sets of a calling convention (ABI 3 addition).
+ * Registers are returned in ABI order as canonical slices of the machine
+ * width. *count always receives the set size; out may be NULL only with
+ * capacity zero; a smaller nonzero capacity returns LIMIT without writing.
+ * Implemented for the MIPS conventions (O32 on MIPS32, N32/N64/O64 on MIPS64,
+ * EABI on either); other conventions return UNSUPPORTED. FP sets use the
+ * machine-width FPR slice; o32 doubles span an even/odd pair (FR=0) or the
+ * full 64-bit even register (FR=1). */
+enum { XXSYM_CC_REGS_INT_ARGS = 0u, XXSYM_CC_REGS_INT_RETURN = 1u,
+       XXSYM_CC_REGS_FP_ARGS = 2u, XXSYM_CC_REGS_FP_RETURN = 3u };
+XXSYM_API xxsym_status xxsym_adapter_cc_registers(xxsym_machine, xxsym_calling_convention, uint32_t set,
+                                                  xxsym_reg_desc *out, size_t capacity, size_t *count);
 
 
 

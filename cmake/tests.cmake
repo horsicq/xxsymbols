@@ -1,5 +1,32 @@
 set(_test_library xxsymbols)
-find_program(XXSYMBOLS_TEST_CLANG NAMES clang.exe clang HINTS "F:/dev/llvm/22.1.8/bin")
+# External test tools are cached FILEPATH/PATH variables found by find_program/find_path; the HINTS keep the
+# developer folders. A variable set to NOTFOUND hides its tool (no search); every test that needs a missing tool is
+# skipped with a STATUS message, and the full list is printed at the end of this file.
+set(XXSYMBOLS_TEST_LLVM_HINTS "F:/dev/llvm/22.1.8/bin" CACHE STRING "Folders searched first for LLVM test tools")
+set(XXSYMBOLS_TEST_ZIG_GLOBS "F:/dev/zig/*/*;C:/dev/zig/*/*" CACHE STRING "Globs of folders searched for zig")
+set_property(GLOBAL PROPERTY XXSYMBOLS_SKIPPED_TESTS "")
+function(xxsymbols_find_test_tool _var)
+    if("${${_var}}" STREQUAL "NOTFOUND")
+        return()
+    endif()
+    find_program(${_var} ${ARGN})
+    if(${_var} AND NOT EXISTS "${${_var}}")
+        message(STATUS "xxsymbols: ${_var}=${${_var}} does not exist; treated as missing")
+        set(${_var} "NOTFOUND" PARENT_SCOPE)
+    endif()
+endfunction()
+function(xxsymbols_skip_tests _reason)
+    message(STATUS "xxsymbols: ${_reason}; skipped tests: ${ARGN}")
+    set_property(GLOBAL APPEND PROPERTY XXSYMBOLS_SKIPPED_TESTS ${ARGN})
+endfunction()
+xxsymbols_find_test_tool(XXSYMBOLS_TEST_CLANG NAMES clang.exe clang HINTS ${XXSYMBOLS_TEST_LLVM_HINTS})
+xxsymbols_find_test_tool(XXSYMBOLS_TEST_LLD NAMES ld.lld.exe ld.lld HINTS ${XXSYMBOLS_TEST_LLVM_HINTS})
+xxsymbols_find_test_tool(XXSYMBOLS_TEST_LLVM_DWP NAMES llvm-dwp.exe llvm-dwp HINTS ${XXSYMBOLS_TEST_LLVM_HINTS})
+xxsymbols_find_test_tool(XXSYMBOLS_TEST_LLVM_PDBUTIL NAMES llvm-pdbutil.exe llvm-pdbutil HINTS ${XXSYMBOLS_TEST_LLVM_HINTS})
+if(NOT XXSYMBOLS_TEST_CLANG)
+    message(STATUS "xxsymbols: XXSYMBOLS_TEST_CLANG not found; xxsymbols_session, xxsymbols_contract, "
+        "xxsymbols_shared_session and xxsymbols_integration_real_elf run without their clang DWARF fixtures")
+endif()
 if(XXSYMBOLS_TEST_CLANG)
     set(_session_fixture "${CMAKE_CURRENT_BINARY_DIR}/session_fixture.o")
     add_custom_command(OUTPUT "${_session_fixture}"
@@ -59,7 +86,17 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         target_link_options(xxsymbols_extension_fixture_${_fixture} PRIVATE /DEBUG /INCREMENTAL:NO /BASE:0x180000000)
         xxsymbols_warnings(xxsymbols_extension_fixture_${_fixture})
     endforeach()
-    find_program(XXSYMBOLS_TEST_MINGW_GCC NAMES gcc.exe HINTS "C:/Qt/Tools/mingw1310_64/bin" NO_DEFAULT_PATH)
+    xxsymbols_find_test_tool(XXSYMBOLS_TEST_MINGW_GCC NAMES gcc.exe HINTS "C:/Qt/Tools/mingw1310_64/bin" NO_DEFAULT_PATH)
+    if(NOT XXSYMBOLS_TEST_MINGW_GCC)
+        set(_mingw_skipped xxsymbols_extension_review_pe-extent xxsymbols_inline_frames_dw4 xxsymbols_inline_frames_dw5
+            xxsymbols_inline_binutils_dw4 xxsymbols_inline_binutils_dw5 xxsymbols_inline_frames_split
+            xxsymbols_inline_instances_dw4 xxsymbols_inline_instances_dw5 xxsymbols_inline_instances_split
+            xxsymbols_inline_instances_symtab xxsymbols_extensions_static xxsymbols_input_sharing xxsymbols_input_review)
+        if(TARGET xxsymbols_shared)
+            list(APPEND _mingw_skipped xxsymbols_extensions_shared)
+        endif()
+        xxsymbols_skip_tests("XXSYMBOLS_TEST_MINGW_GCC (MinGW gcc) not found" ${_mingw_skipped})
+    endif()
     if(XXSYMBOLS_TEST_MINGW_GCC)
         set(_extension_mingw "${CMAKE_CURRENT_BINARY_DIR}/extension-mingw.dll")
         add_custom_command(OUTPUT "${_extension_mingw}"
@@ -383,9 +420,11 @@ endif()
 
 # ARM64 PAC and negotiated unwind metadata, with offline compiler evidence.
 if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND MSVC_C_ARCHITECTURE_ID STREQUAL "x64" AND Python3_Interpreter_FOUND)
-    find_path(XXSYMBOLS_UNWIND_LLVM_DIR NAMES clang.exe
-        HINTS "F:/dev/llvm/22.1.8/bin" DOC "LLVM tools directory for compiled unwind fixtures")
-    find_program(XXSYMBOLS_UNWIND_READELF NAMES readelf.exe readelf
+    if(NOT "${XXSYMBOLS_UNWIND_LLVM_DIR}" STREQUAL "NOTFOUND")
+        find_path(XXSYMBOLS_UNWIND_LLVM_DIR NAMES clang.exe
+            HINTS ${XXSYMBOLS_TEST_LLVM_HINTS} DOC "LLVM tools directory for compiled unwind fixtures")
+    endif()
+    xxsymbols_find_test_tool(XXSYMBOLS_UNWIND_READELF NAMES readelf.exe readelf
         HINTS "C:/Qt/Tools/mingw1310_64/bin")
     set(_unwind_ex_tools ON)
     foreach(_tool clang.exe clang++.exe ld.lld.exe lld-link.exe llvm-nm.exe llvm-objdump.exe llvm-readobj.exe)
@@ -421,6 +460,11 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND MSVC_C_ARCHITECTURE_ID STREQUAL "x64
     endforeach()
     else()
         message(STATUS "Compiled unwind extension tests disabled: set XXSYMBOLS_UNWIND_LLVM_DIR and XXSYMBOLS_UNWIND_READELF")
+        set(_unwind_skipped xxsymbols_unwind_ex_static)
+        if(TARGET xxsymbols_shared)
+            list(APPEND _unwind_skipped xxsymbols_unwind_ex_shared)
+        endif()
+        xxsymbols_skip_tests("LLVM tools in XXSYMBOLS_UNWIND_LLVM_DIR or XXSYMBOLS_UNWIND_READELF not found" ${_unwind_skipped})
     endif()
 endif()
 
@@ -512,6 +556,9 @@ if(XXSYMBOLS_TEST_CLANG AND MSVC)
     add_test(NAME xxsymbols_completion_coff COMMAND xxsymbols_completion_static object "${_completion_coff}")
     add_test(NAME xxsymbols_completion_macho COMMAND xxsymbols_completion_static object
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/zdebug/macho__x86_64-apple-macos11__dw5__O0.o")
+else()
+    xxsymbols_skip_tests("XXSYMBOLS_TEST_CLANG (or MSVC) missing" xxsymbols_completion_elf xxsymbols_completion_coff
+        xxsymbols_completion_macho xxsymbols_completion_cancel)
 endif()
 
 # Fix-round fault injection and lazy cancellation regression cases.
@@ -519,7 +566,10 @@ add_executable(xxsymbols_completion_fix tests/query/test_completion_fix.c)
 target_link_libraries(xxsymbols_completion_fix PRIVATE ${_test_library})
 xxsymbols_warnings(xxsymbols_completion_fix)
 add_test(NAME xxsymbols_completion_fix COMMAND xxsymbols_completion_fix)
-add_test(NAME xxsymbols_completion_cancel COMMAND xxsymbols_completion_static cancel "${_completion_obj}")
+if(TARGET xxsymbols_completion_fixtures)
+    # Without the clang object the argument would vanish and the default suite would run instead.
+    add_test(NAME xxsymbols_completion_cancel COMMAND xxsymbols_completion_static cancel "${_completion_obj}")
+endif()
 
 # The real PDB reader and the provider raw pass must agree past their bounded
 # inline stack, including sibling sites and locals after an overflow.
@@ -602,14 +652,24 @@ if(XXSYMBOLS_OOM_TESTS)
 endif()
 
 
-if(XXSYMBOLS_TEST_CLANG AND EXISTS "F:/dev/llvm/22.1.8/bin/llvm-dwp.exe" AND EXISTS "F:/dev/llvm/22.1.8/bin/ld.lld.exe")
+if(NOT (XXSYMBOLS_TEST_CLANG AND XXSYMBOLS_TEST_LLD AND XXSYMBOLS_TEST_LLVM_DWP))
+    set(_dwp_skipped xxsymbols_inline_instances_dwp)
+    if(Python3_Interpreter_FOUND)
+        list(APPEND _dwp_skipped xxsymbols_dwp_regressions)
+        if(XXSYMBOLS_OOM_TESTS)
+            list(APPEND _dwp_skipped xxsymbols_dwp_open_oom xxsymbols_dwo_open_oom)
+        endif()
+    endif()
+    xxsymbols_skip_tests("XXSYMBOLS_TEST_CLANG, XXSYMBOLS_TEST_LLD or XXSYMBOLS_TEST_LLVM_DWP missing" ${_dwp_skipped})
+endif()
+if(XXSYMBOLS_TEST_CLANG AND XXSYMBOLS_TEST_LLD AND XXSYMBOLS_TEST_LLVM_DWP)
     set(_instances_dwp_dir "${CMAKE_CURRENT_BINARY_DIR}/instances-dwp")
     file(MAKE_DIRECTORY "${_instances_dwp_dir}")
     add_custom_command(OUTPUT "${_instances_dwp_dir}/fixture.so" "${_instances_dwp_dir}/fixture.so.dwp"
         COMMAND "${XXSYMBOLS_TEST_CLANG}" -target x86_64-linux-gnu -O2 -g -gdwarf-4 -gsplit-dwarf -fPIC -Wno-ignored-attributes -Wno-unknown-attributes
             -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/inline_fixture.c" -o "${_instances_dwp_dir}/fixture.o"
-        COMMAND "F:/dev/llvm/22.1.8/bin/ld.lld.exe" -shared "${_instances_dwp_dir}/fixture.o" -o "${_instances_dwp_dir}/fixture.so"
-        COMMAND "F:/dev/llvm/22.1.8/bin/llvm-dwp.exe" "${_instances_dwp_dir}/fixture.dwo" -o "${_instances_dwp_dir}/fixture.so.dwp"
+        COMMAND "${XXSYMBOLS_TEST_LLD}" -shared "${_instances_dwp_dir}/fixture.o" -o "${_instances_dwp_dir}/fixture.so"
+        COMMAND "${XXSYMBOLS_TEST_LLVM_DWP}" "${_instances_dwp_dir}/fixture.dwo" -o "${_instances_dwp_dir}/fixture.so.dwp"
         COMMAND ${CMAKE_COMMAND} -E rename "${_instances_dwp_dir}/fixture.dwo" "${_instances_dwp_dir}/fixture.retained-dwo"
         DEPENDS tests/query/inline_fixture.c VERBATIM)
     add_custom_target(xxsymbols_inline_instances_dwp_fixture DEPENDS "${_instances_dwp_dir}/fixture.so" "${_instances_dwp_dir}/fixture.so.dwp")
@@ -626,8 +686,15 @@ endif()
 
 if(Python3_Interpreter_FOUND AND TARGET xxsymbols_inline_fixture AND
    EXISTS "F:/ownCloud_build/CDWARFRipper/corpus/bin/clang_elf_cpp__x86_64-linux-gnu__dw4__O2.so")
+    set(_instances_pdbutil "")
+    if(XXSYMBOLS_TEST_LLVM_PDBUTIL)
+        set(_instances_pdbutil "${XXSYMBOLS_TEST_LLVM_PDBUTIL}")
+    else()
+        message(STATUS "xxsymbols: XXSYMBOLS_TEST_LLVM_PDBUTIL not found; xxsymbols_inline_instances_oracle runs without the llvm-pdbutil cross-check")
+    endif()
     add_test(NAME xxsymbols_inline_instances_oracle COMMAND "${Python3_EXECUTABLE}" -I -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/inline_instances_oracle.py" $<TARGET_FILE:xxsymbols_inline_instances>)
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/inline_instances_oracle.py" $<TARGET_FILE:xxsymbols_inline_instances>
+        ${_instances_pdbutil})
 endif()
 
 add_executable(xxsymbols_dwp_header tests/query/test_dwp_header.c)
@@ -650,7 +717,14 @@ xxsymbols_warnings(xxsymbols_dwarf_shared)
 add_test(NAME xxsymbols_dwarf_shared COMMAND xxsymbols_dwarf_shared)
 
 # MIPS register/provider/unwind model checks use externally decoded CFI rows.
-find_program(XXSYMBOLS_MIPS_OBJDUMP NAMES llvm-objdump HINTS "F:/dev/llvm/22.1.8/bin")
+xxsymbols_find_test_tool(XXSYMBOLS_MIPS_OBJDUMP NAMES llvm-objdump HINTS ${XXSYMBOLS_TEST_LLVM_HINTS})
+if(NOT (Python3_Interpreter_FOUND AND XXSYMBOLS_MIPS_OBJDUMP))
+    set(_mips_skipped xxsymbols_mips_model_static xxsymbols_mips_compiler xxsymbols_mips_compiled_static)
+    if(TARGET xxsymbols_shared)
+        list(APPEND _mips_skipped xxsymbols_mips_model_shared xxsymbols_mips_compiled_shared)
+    endif()
+    xxsymbols_skip_tests("XXSYMBOLS_MIPS_OBJDUMP (llvm-objdump) or Python missing" ${_mips_skipped})
+endif()
 if(Python3_Interpreter_FOUND AND XXSYMBOLS_MIPS_OBJDUMP)
     set(_mips_dir "${CMAKE_CURRENT_BINARY_DIR}/mips-fixtures")
     add_custom_command(OUTPUT "${_mips_dir}/generated.stamp"
@@ -685,10 +759,8 @@ if(Python3_Interpreter_FOUND AND XXSYMBOLS_MIPS_OBJDUMP)
     endif()
     # Compiled MIPS fixtures need a MIPS-capable clang (LLVM release builds for Windows lack the MIPS
     # backend; Zig's bundled clang has it), ld.lld and llvm-objdump. Without them these tests are skipped.
-    file(GLOB _mips_zig_dirs LIST_DIRECTORIES true "F:/dev/zig/*/*" "C:/dev/zig/*/*")
-    if(NOT DEFINED XXSYMBOLS_MIPS_ZIG)
-        find_program(XXSYMBOLS_MIPS_ZIG NAMES zig HINTS ${_mips_zig_dirs})
-    endif()
+    file(GLOB _mips_zig_dirs LIST_DIRECTORIES true ${XXSYMBOLS_TEST_ZIG_GLOBS})
+    xxsymbols_find_test_tool(XXSYMBOLS_MIPS_ZIG NAMES zig HINTS ${_mips_zig_dirs})
     if(XXSYMBOLS_MIPS_ZIG)
         set(_mips_clang_default "${XXSYMBOLS_MIPS_ZIG}")
         set(_mips_clang_args_default "clang")
@@ -698,20 +770,20 @@ if(Python3_Interpreter_FOUND AND XXSYMBOLS_MIPS_OBJDUMP)
     endif()
     set(XXSYMBOLS_MIPS_CLANG "${_mips_clang_default}" CACHE FILEPATH "MIPS-enabled clang (or zig) for compiled C fixtures")
     set(XXSYMBOLS_MIPS_CLANG_ARGS "${_mips_clang_args_default}" CACHE STRING "Prefix arguments for MIPS clang (clang for Zig)")
-    find_program(XXSYMBOLS_MIPS_LLD NAMES ld.lld HINTS "F:/dev/llvm/22.1.8/bin")
+    xxsymbols_find_test_tool(XXSYMBOLS_MIPS_LLD NAMES ld.lld HINTS ${XXSYMBOLS_TEST_LLVM_HINTS})
     set(_mips_clang "${XXSYMBOLS_MIPS_CLANG}")
     set(_mips_clang_args "${XXSYMBOLS_MIPS_CLANG_ARGS}")
     set(_mips_registered_targets "")
     if(_mips_clang AND XXSYMBOLS_MIPS_LLD)
         execute_process(COMMAND "${_mips_clang}" ${_mips_clang_args} --print-targets
-            OUTPUT_VARIABLE _mips_registered_targets ERROR_QUIET TIMEOUT 30)
+            OUTPUT_VARIABLE _mips_registered_targets ERROR_QUIET TIMEOUT 180)
     endif()
     if(NOT _mips_registered_targets MATCHES "mips[ \t]+-" AND XXSYMBOLS_MIPS_ZIG AND XXSYMBOLS_MIPS_LLD)
         # A stale clang cache may name a Windows LLVM build without MIPS.
         set(_mips_clang "${XXSYMBOLS_MIPS_ZIG}")
         set(_mips_clang_args clang)
         execute_process(COMMAND "${_mips_clang}" ${_mips_clang_args} --print-targets
-            OUTPUT_VARIABLE _mips_registered_targets ERROR_QUIET TIMEOUT 30)
+            OUTPUT_VARIABLE _mips_registered_targets ERROR_QUIET TIMEOUT 180)
         if(_mips_registered_targets MATCHES "mips[ \t]+-")
             message(STATUS "xxsymbols: using Zig clang for compiled MIPS fixtures")
         endif()
@@ -737,5 +809,141 @@ if(Python3_Interpreter_FOUND AND XXSYMBOLS_MIPS_OBJDUMP)
         endforeach()
     else()
         message(STATUS "xxsymbols: compiled MIPS fixture tests skipped (no MIPS-capable clang/zig, ld.lld or llvm-objdump)")
+        set(_mips_skipped xxsymbols_mips_compiler xxsymbols_mips_compiled_static)
+        if(TARGET xxsymbols_mips_shared)
+            list(APPEND _mips_skipped xxsymbols_mips_compiled_shared)
+        endif()
+        xxsymbols_skip_tests("no MIPS-capable XXSYMBOLS_MIPS_CLANG/XXSYMBOLS_MIPS_ZIG or no XXSYMBOLS_MIPS_LLD" ${_mips_skipped})
     endif()
 endif()
+
+# Decoder status and compressed-section allocation-failure coverage.
+if(Python3_Interpreter_FOUND)
+    set(_zstat_dir "${CMAKE_CURRENT_BINARY_DIR}/zstat-fixtures")
+    add_custom_command(OUTPUT "${_zstat_dir}/gnu32le.elf"
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/zstat_fixtures.py" "${_zstat_dir}"
+        DEPENDS tests/query/zstat_fixtures.py VERBATIM)
+    add_custom_target(xxsymbols_zstat_fixtures DEPENDS "${_zstat_dir}/gnu32le.elf")
+    add_executable(xxsymbols_zstat tests/query/test_zstat.c)
+    target_link_libraries(xxsymbols_zstat PRIVATE ${_test_library})
+    xxsymbols_warnings(xxsymbols_zstat)
+    add_dependencies(xxsymbols_zstat xxsymbols_zstat_fixtures)
+    if(XXSYMBOLS_OOM_TESTS)
+        target_compile_definitions(xxsymbols_zstat PRIVATE XXSYM_ZSTAT_OOM)
+    endif()
+    if(WIN32)
+        add_custom_command(TARGET xxsymbols_zstat POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_zstat>
+                $<TARGET_FILE_DIR:xxsymbols_zstat> COMMAND_EXPAND_LISTS)
+    endif()
+    add_test(NAME xxsymbols_zstat COMMAND xxsymbols_zstat "${_zstat_dir}")
+endif()
+# Verification infrastructure (round 4): the lane-N SRM oracle from the source tree, the ctest-free module-open
+# benchmark tool (tools/bench_open.c, driven by bench_open.py) and the list of tests skipped for missing tools.
+set(XXSYMBOLS_LANE_N_SAMPLES_DIR "F:/ownCloud_build/CPDBRipper/samples" CACHE PATH
+    "Folder with the corpus Portable PDBs of the lane-N oracle (absent: those two inputs are skipped)")
+if(Python3_Interpreter_FOUND)
+    add_test(NAME xxsymbols_lane_n_oracle COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/lane_n/run_oracle.py" --exe $<TARGET_FILE:xxsymbols_query_lane_n>
+        --source "${CMAKE_CURRENT_SOURCE_DIR}" --work "${CMAKE_CURRENT_BINARY_DIR}/lane-n-oracle"
+        --samples-dir "${XXSYMBOLS_LANE_N_SAMPLES_DIR}")
+else()
+    xxsymbols_skip_tests("Python 3 not found" xxsymbols_lane_n_oracle)
+endif()
+add_executable(xxsymbols_bench_open tools/bench_open.c)
+target_link_libraries(xxsymbols_bench_open PRIVATE ${_test_library})
+xxsymbols_warnings(xxsymbols_bench_open)
+if(WIN32)
+    add_custom_command(TARGET xxsymbols_bench_open POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_bench_open>
+            $<TARGET_FILE_DIR:xxsymbols_bench_open> COMMAND_EXPAND_LISTS)
+endif()
+
+# Round 4 DWARF lane: big-endian Mach-O __zdebug_*, compressed .dwp packages,
+# provider diagnostics, loose .dwo files with type units, probe cache.
+add_executable(xxsymbols_dwarf_r4 tests/query/dwarf_r4/test_dwarf_r4.c)
+target_link_libraries(xxsymbols_dwarf_r4 PRIVATE ${_test_library})
+xxsymbols_warnings(xxsymbols_dwarf_r4)
+if(WIN32)
+    add_custom_command(TARGET xxsymbols_dwarf_r4 POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_dwarf_r4>
+            $<TARGET_FILE_DIR:xxsymbols_dwarf_r4> COMMAND_EXPAND_LISTS)
+endif()
+if(Python3_Interpreter_FOUND)
+    set(_r4_src "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/dwarf_r4")
+    set(_r4_be_dir "${CMAKE_CURRENT_BINARY_DIR}/dwarf-r4-be")
+    add_custom_command(OUTPUT "${_r4_be_dir}/be_macho.stamp"
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${_r4_src}/be_macho.py" "${_r4_be_dir}" "${_r4_src}/ppc32be.c"
+            "${_r4_src}/ppc32be_dw4.elf" "${_r4_src}/ppc32be_dw5.elf"
+        DEPENDS "${_r4_src}/be_macho.py" "${_r4_src}/ppc32be.c" "${_r4_src}/ppc32be_dw4.elf" "${_r4_src}/ppc32be_dw5.elf" VERBATIM)
+    add_custom_target(xxsymbols_dwarf_r4_be_fixtures DEPENDS "${_r4_be_dir}/be_macho.stamp")
+    add_dependencies(xxsymbols_dwarf_r4 xxsymbols_dwarf_r4_be_fixtures)
+    foreach(_r4_dw 4 5)
+        add_test(NAME xxsymbols_dwarf_r4_be_macho_dw${_r4_dw} COMMAND xxsymbols_dwarf_r4 be "${_r4_be_dir}" macho_be_ppc32be_dw${_r4_dw})
+        if(TARGET xxsymbols_zdebug_macho)
+            foreach(_r4_case equal corrupt)
+                add_test(NAME xxsymbols_zdebug_macho_${_r4_case}_be_ppc32_dw${_r4_dw}
+                    COMMAND xxsymbols_zdebug_macho ${_r4_case} "${_r4_be_dir}" macho_be_ppc32be_dw${_r4_dw})
+            endforeach()
+        endif()
+    endforeach()
+    if(XXSYMBOLS_TEST_CLANG AND TARGET xxsymbols_inline_instances_dwp_fixture)
+        get_filename_component(_r4_llvm "${XXSYMBOLS_TEST_CLANG}" DIRECTORY)
+        foreach(_r4_mode packages loose probe probe-backslash snapshot unit)
+            add_test(NAME xxsymbols_dwarf_r4_${_r4_mode} COMMAND "${Python3_EXECUTABLE}" -I -B "${_r4_src}/dwarf_r4_split.py" ${_r4_mode}
+                $<TARGET_FILE:xxsymbols_dwarf_r4> $<TARGET_FILE:xxsymbols_inline_instances> "${CMAKE_CURRENT_BINARY_DIR}"
+                "${_r4_llvm}" "${_instances_dwp_dir}")
+            set_tests_properties(xxsymbols_dwarf_r4_${_r4_mode} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+        endforeach()
+        set_tests_properties(xxsymbols_dwarf_r4_probe xxsymbols_dwarf_r4_probe-backslash PROPERTIES RUN_SERIAL TRUE)
+    endif()
+endif()
+
+# Round-4 MIPS: calling conventions + register sets, o32 FR=1 (-mfp64) FPR
+# recovery and MIPS16e/microMIPS ISA bits, on Zig-clang compiled fixtures.
+if(Python3_Interpreter_FOUND AND XXSYMBOLS_MIPS_OBJDUMP AND XXSYMBOLS_MIPS_LLD AND _mips_registered_targets MATCHES "mips[ 	]+-")
+    set(_mips2_dir "${CMAKE_CURRENT_BINARY_DIR}/mips2-fixtures")
+    add_custom_command(OUTPUT "${_mips2_dir}/compiled.json"
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/mips2_compile.py"
+            "${_mips2_dir}" "${_mips_clang}" "${XXSYMBOLS_MIPS_LLD}" "${_mips_clang_args}"
+        DEPENDS tests/query/mips2_compile.py tests/query/mips2_fixture.c tests/query/mips2_fr1_cfi.S
+            tests/query/mips2_callsite.c tests/query/mips2_split.c VERBATIM)
+    add_custom_target(xxsymbols_mips2_fixtures DEPENDS "${_mips2_dir}/compiled.json")
+    add_test(NAME xxsymbols_mips2_compiler COMMAND "${CMAKE_COMMAND}" --build
+        "${CMAKE_BINARY_DIR}" --config $<CONFIG> --target xxsymbols_mips2_fixtures)
+    set_tests_properties(xxsymbols_mips2_compiler PROPERTIES RUN_SERIAL TRUE FIXTURES_SETUP mips2_compiled)
+    set(_mips2_pdb "${CMAKE_CURRENT_SOURCE_DIR}/../../CPDBRipper/tests/data/dbg_x64.pdb")
+    set(_mips2_pdb_args)
+    if(EXISTS "${_mips2_pdb}")
+        set(_mips2_pdb_args --pdb "${_mips2_pdb}")
+    endif()
+    foreach(_variant static shared)
+        if(_variant STREQUAL "static")
+            set(_mips2_library ${_test_library})
+        elseif(TARGET xxsymbols_shared)
+            set(_mips2_library xxsymbols_shared)
+        else()
+            continue()
+        endif()
+        add_executable(xxsymbols_mips2_${_variant} tests/query/test_mips2.c)
+        target_link_libraries(xxsymbols_mips2_${_variant} PRIVATE ${_mips2_library})
+        xxsymbols_warnings(xxsymbols_mips2_${_variant})
+        add_test(NAME xxsymbols_mips2_${_variant} COMMAND "${Python3_EXECUTABLE}" -I -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/mips2_oracle.py" "$<TARGET_FILE:xxsymbols_mips2_${_variant}>"
+            "${XXSYMBOLS_MIPS_OBJDUMP}" "${_mips2_dir}" ${_mips2_pdb_args}
+            "$<TARGET_RUNTIME_DLLS:xxsymbols_mips2_${_variant}>" COMMAND_EXPAND_LISTS)
+        set_tests_properties(xxsymbols_mips2_${_variant} PROPERTIES RUN_SERIAL TRUE FIXTURES_REQUIRED mips2_compiled)
+        if(WIN32)
+            add_custom_command(TARGET xxsymbols_mips2_${_variant} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_mips2_${_variant}>
+                    $<TARGET_FILE_DIR:xxsymbols_mips2_${_variant}> COMMAND_EXPAND_LISTS)
+        endif()
+    endforeach()
+else()
+    xxsymbols_skip_tests("MIPS-capable clang/zig, ld.lld, llvm-objdump or Python missing"
+        xxsymbols_mips2_compiler xxsymbols_mips2_static xxsymbols_mips2_shared)
+endif()
+get_property(_xxsym_skipped_tests GLOBAL PROPERTY XXSYMBOLS_SKIPPED_TESTS)
+list(REMOVE_DUPLICATES _xxsym_skipped_tests)
+list(LENGTH _xxsym_skipped_tests _xxsym_skipped_count)
+message(STATUS "xxsymbols: ${_xxsym_skipped_count} tests skipped for missing tools: ${_xxsym_skipped_tests}")

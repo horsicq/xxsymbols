@@ -23,6 +23,7 @@ typedef struct xu_record
     bool personality_indirect;
     bool lsda_indirect;
     bool leaf;
+    bool mips_fp64; /* o32 FR=1: 64-bit FPR rules */
     uint64_t preferred_base;
     uint64_t lookup_pc;
     xxsym_unwind_rule rules[XX_QCFI_REGISTERS];
@@ -48,6 +49,7 @@ typedef struct xu_exec
     bool big_endian;
     bool signal_frame;
     bool extended;
+    bool mips_fp64;
     xxsym_unwind_authenticate_ra_fn authenticate_return_address;
     void *authenticate_user;
     uint32_t pac_va_bits;
@@ -79,4 +81,6 @@ xxsym_status xu_execute_pe(xu_exec *, const xu_record *, uint64_t, uint64_t *, u
 xxsym_status xu_x86_fpo(xu_exec *, const xu_record *, uint64_t, uint64_t *, uint64_t *);
 xxsym_status xu_x86_epilogue(xu_exec *, const xu_record *, uint64_t, uint64_t *, uint64_t *);
 xxsym_status xu_ra_search(xu_exec *, uint64_t, uint64_t *);
+/* Space mapping-selection PC (MIPS ISA-tagged return addresses). */
+uint64_t xxsym_space_return_lookup(const xxsym_space *, uint64_t, bool, xxsym_machine);
 #endif

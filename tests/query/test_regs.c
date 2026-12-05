@@ -8,6 +8,72 @@
 #define CHECK(x) do { if(!(x)) { fprintf(stderr,"line %d: %s\n",__LINE__,#x); return 1; } } while(0)
 _Static_assert(XXSYM_QUERY_ABI_VERSION == 3 && XXSYM_REG_ARM64_RA_SIGN_STATE == 312 && XXSYM_REG_MIPS_R0 == 313, "register ABI");
 _Static_assert(XXSYM_MACHINE_MIPS32 == 5 && XXSYM_MACHINE_MIPS64 == 6, "machine ABI");
+/* Round 4 MIPS appendix after MIPS_PC (382): DSP accumulators, FP condition
+ * codes, MSA vectors and MSA control registers. */
+_Static_assert(XXSYM_REG_MIPS_PC == 382 && XXSYM_REG_MIPS_HI1 == 383 && XXSYM_REG_MIPS_LO1 == 384 &&
+               XXSYM_REG_MIPS_HI2 == 385 && XXSYM_REG_MIPS_LO2 == 386 && XXSYM_REG_MIPS_HI3 == 387 &&
+               XXSYM_REG_MIPS_LO3 == 388 && XXSYM_REG_MIPS_FCC0 == 389 && XXSYM_REG_MIPS_FCC7 == 396 &&
+               XXSYM_REG_MIPS_W0 == 397 && XXSYM_REG_MIPS_W31 == 428 && XXSYM_REG_MIPS_MSAIR == 429 &&
+               XXSYM_REG_MIPS_MSACSR == 430 && XXSYM_REG_MIPS_MSAUNMAP == 436, "MIPS round-4 register ABI");
+_Static_assert(XXSYM_CC_AAPCS64 == 10 && XXSYM_CC_MIPS_O32 == 11 && XXSYM_CC_MIPS_N32 == 12 &&
+               XXSYM_CC_MIPS_N64 == 13 && XXSYM_CC_MIPS_O64 == 14 && XXSYM_CC_MIPS_EABI == 15, "MIPS CC ABI");
+static int mips_round4(void)
+{
+    static const char *const msa[]={"MSAIR","MSACSR","MSAACCESS","MSASAVE","MSAMODIFY","MSAREQUEST","MSAMAP","MSAUNMAP"};
+    unsigned m,k;
+    for (m=0;m<2;++m) {
+        xxsym_machine machine=m?XXSYM_MACHINE_MIPS64:XXSYM_MACHINE_MIPS32;
+        unsigned width=m?64u:32u;
+        xxsym_reg_desc d; uint32_t number; const char *name; size_t count,i,dwarf=0;
+        for (k=0;k<6;++k) {
+            xxsym_reg expected=(xxsym_reg)(XXSYM_REG_MIPS_HI1+k);
+            char text[8];
+            CHECK(xxsym_reg_from_dwarf(machine,176+k,&d)==XXSYM_OK && d.reg==expected && !d.bit_offset && d.bit_width==width);
+            CHECK(xxsym_reg_to_dwarf(machine,d,&number)==XXSYM_OK && number==176+k);
+            CHECK(xxsym_reg_to_codeview(machine,d,&number)==XXSYM_E_NOT_FOUND);
+            snprintf(text,sizeof(text),"%s%u",k%2?"LO":"HI",k/2+1);
+            CHECK(xxsym_reg_name(machine,d,&name)==XXSYM_OK && !strcmp(name,text));
+        }
+        CHECK(xxsym_reg_from_dwarf(machine,175,&d)==XXSYM_E_NOT_FOUND);
+        CHECK(xxsym_reg_from_dwarf(machine,182,&d)==XXSYM_E_NOT_FOUND);
+        /* MSA W registers alias the FPRs: DWARF 32-63 stay F0-F31 with the
+         * unchanged machine width; W has no DWARF/CodeView number. */
+        for (k=0;k<32;++k) {
+            char text[8];
+            CHECK(xxsym_reg_from_dwarf(machine,32+k,&d)==XXSYM_OK && d.reg==(xxsym_reg)(XXSYM_REG_MIPS_F0+k) && d.bit_width==width);
+            d.reg=(xxsym_reg)(XXSYM_REG_MIPS_W0+k); d.bit_offset=0; d.bit_width=128;
+            CHECK(xxsym_reg_to_dwarf(machine,d,&number)==XXSYM_E_NOT_FOUND);
+            CHECK(xxsym_reg_to_codeview(machine,d,&number)==XXSYM_E_NOT_FOUND);
+            snprintf(text,sizeof(text),"W%u",k);
+            CHECK(xxsym_reg_name(machine,d,&name)==XXSYM_OK && !strcmp(name,text));
+            d.bit_width=129; CHECK(xxsym_reg_name(machine,d,&name)==XXSYM_E_NOT_FOUND);
+            d.reg=(xxsym_reg)(XXSYM_REG_MIPS_F0+k); d.bit_width=64;
+            CHECK(xxsym_reg_name(machine,d,&name)==XXSYM_OK);
+            d.bit_width=128; CHECK(xxsym_reg_name(machine,d,&name)==XXSYM_E_NOT_FOUND);
+        }
+        for (k=0;k<8;++k) {
+            char text[8];
+            d.reg=(xxsym_reg)(XXSYM_REG_MIPS_FCC0+k); d.bit_offset=0; d.bit_width=1;
+            snprintf(text,sizeof(text),"FCC%u",k);
+            CHECK(xxsym_reg_name(machine,d,&name)==XXSYM_OK && !strcmp(name,text));
+            CHECK(xxsym_reg_to_dwarf(machine,d,&number)==XXSYM_E_NOT_FOUND);
+            d.bit_width=2; CHECK(xxsym_reg_name(machine,d,&name)==XXSYM_E_NOT_FOUND);
+            d.reg=(xxsym_reg)(XXSYM_REG_MIPS_MSAIR+k); d.bit_width=32;
+            CHECK(xxsym_reg_name(machine,d,&name)==XXSYM_OK && !strcmp(name,msa[k]));
+            CHECK(xxsym_reg_to_dwarf(machine,d,&number)==XXSYM_E_NOT_FOUND);
+            CHECK(xxsym_reg_name(XXSYM_MACHINE_ARM64,d,&name)==XXSYM_E_NOT_FOUND);
+        }
+        CHECK(xxsym_reg_table_count(machine,true,&count)==XXSYM_OK && count==72);
+        for (i=0;i<count;++i) {
+            xxsym_reg_mapping row;
+            CHECK(xxsym_reg_table_entry(machine,true,i,&row)==XXSYM_OK);
+            if (row.number>=176) ++dwarf;
+        }
+        CHECK(dwarf==6);
+    }
+    printf("MIPS_ROUND4_REGISTERS: accumulators=6 fcc=8 msa_w=32 msa_control=8 dwarf_rows=72 per machine\n");
+    return 0;
+}
 static bool same(xxsym_reg_desc a,xxsym_reg_desc b) { return a.reg==b.reg && a.bit_offset==b.bit_offset && a.bit_width==b.bit_width; }
 int main(void)
 {
@@ -134,6 +200,7 @@ int main(void)
           for (j=0;j<sizeof(pe)/sizeof(pe[0]);++j)
               CHECK(strcmp(xx_ms_pdb_register_to_string(pe[j],39),"IntSP")==0); }
     }
+    CHECK(mips_round4()==0);
     printf("REGISTERS_OK: %zu CodeView entries; all 393216 IDs checked against xxfclib; DWARF roundtrips passed\n",total);
     return 0;
 }

@@ -428,3 +428,75 @@ xxsym_status xxsym_adapter_analyze(xxsym_module *m, const xxsym_query_filter *fi
     xx_mem_free(c.ids);
     return status;
 }
+/* MIPS psABI register sets: o32/o64 pass four integer arguments (a0-a3) and
+ * FP arguments in f12/f14; n32/n64 pass eight (a0-a7) and f12-f19; EABI
+ * passes eight integer and eight FP arguments (f12-f19 with 64-bit FPRs,
+ * even f12-f18 with 32-bit FPRs). Returns use v0/v1 and f0/f2. */
+xxsym_status xxsym_adapter_cc_registers(xxsym_machine machine, xxsym_calling_convention cc, uint32_t set,
+                                        xxsym_reg_desc *out, size_t capacity, size_t *count)
+{
+    xxsym_reg_desc regs[8];
+    size_t n = 0;
+    size_t i;
+    unsigned width;
+    bool four;
+    if (!count || (!out && capacity) || set > XXSYM_CC_REGS_FP_RETURN) {
+        return XXSYM_E_INVALID_ARGUMENT;
+    }
+    *count = 0;
+    if (cc != XXSYM_CC_MIPS_O32 && cc != XXSYM_CC_MIPS_N32 && cc != XXSYM_CC_MIPS_N64 &&
+        cc != XXSYM_CC_MIPS_O64 && cc != XXSYM_CC_MIPS_EABI) {
+        return XXSYM_E_UNSUPPORTED;
+    }
+    if ((machine != XXSYM_MACHINE_MIPS32 && machine != XXSYM_MACHINE_MIPS64) ||
+        (cc == XXSYM_CC_MIPS_O32 && machine != XXSYM_MACHINE_MIPS32) ||
+        ((cc == XXSYM_CC_MIPS_N32 || cc == XXSYM_CC_MIPS_N64 || cc == XXSYM_CC_MIPS_O64) && machine != XXSYM_MACHINE_MIPS64)) {
+        return XXSYM_E_INVALID_ARGUMENT;
+    }
+    width = machine == XXSYM_MACHINE_MIPS32 ? 32u : 64u;
+    four = cc == XXSYM_CC_MIPS_O32 || cc == XXSYM_CC_MIPS_O64;
+    for (i = 0; i < 8; ++i) {
+        regs[i].bit_offset = 0;
+        regs[i].bit_width = (uint16_t)width;
+    }
+    switch (set) {
+    case XXSYM_CC_REGS_INT_ARGS:
+        n = four ? 4u : 8u;
+        for (i = 0; i < n; ++i) {
+            regs[i].reg = (xxsym_reg)(XXSYM_REG_MIPS_R4 + i);
+        }
+        break;
+    case XXSYM_CC_REGS_INT_RETURN:
+        n = 2;
+        regs[0].reg = XXSYM_REG_MIPS_R2;
+        regs[1].reg = XXSYM_REG_MIPS_R3;
+        break;
+    case XXSYM_CC_REGS_FP_ARGS:
+        if (four || (cc == XXSYM_CC_MIPS_EABI && width == 32)) {
+            n = four ? 2u : 4u;
+            for (i = 0; i < n; ++i) {
+                regs[i].reg = (xxsym_reg)(XXSYM_REG_MIPS_F12 + 2 * i);
+            }
+        } else {
+            n = 8;
+            for (i = 0; i < n; ++i) {
+                regs[i].reg = (xxsym_reg)(XXSYM_REG_MIPS_F12 + i);
+            }
+        }
+        break;
+    default:
+        n = 2;
+        regs[0].reg = XXSYM_REG_MIPS_F0;
+        regs[1].reg = XXSYM_REG_MIPS_F2;
+        break;
+    }
+    *count = n;
+    if (!capacity) {
+        return XXSYM_OK;
+    }
+    if (capacity < n) {
+        return XXSYM_E_LIMIT;
+    }
+    memcpy(out, regs, n * sizeof(regs[0]));
+    return XXSYM_OK;
+}

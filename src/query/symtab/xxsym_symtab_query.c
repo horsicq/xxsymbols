@@ -7,6 +7,100 @@
 #include <string.h>
 #include <stdlib.h>
 
+xxsym_calling_convention xxsym_s_elf_mips_cc(const uint8_t *bytes, size_t n)
+{
+    bool wide, big;
+    uint32_t machine, flags, abi;
+    if (!bytes || n < 52 || memcmp(bytes, "\177ELF", 4) || (bytes[4] != 1 && bytes[4] != 2) ||
+        (bytes[5] != 1 && bytes[5] != 2))
+    {
+        return XXSYM_CC_UNKNOWN;
+    }
+    wide = bytes[4] == 2;
+    big = bytes[5] == 2;
+    if (wide && n < 64)
+    {
+        return XXSYM_CC_UNKNOWN;
+    }
+    machine = (uint32_t)xx_query_read_uint(bytes + 18, 2, big);
+    if (machine != 8 && machine != 10)
+    {
+        return XXSYM_CC_UNKNOWN;
+    }
+    flags = (uint32_t)xx_query_read_uint(bytes + (wide ? 48 : 36), 4, big);
+    abi = flags & UINT32_C(0xf000); /* EF_MIPS_ABI */
+    if (abi == UINT32_C(0x3000) || abi == UINT32_C(0x4000))
+    {
+        return XXSYM_CC_MIPS_EABI;
+    }
+    if (wide)
+    {
+        return XXSYM_CC_MIPS_N64;
+    }
+    if (flags & UINT32_C(0x20)) /* EF_MIPS_ABI2 */
+    {
+        return XXSYM_CC_MIPS_N32;
+    }
+    return abi == UINT32_C(0x2000) ? XXSYM_CC_MIPS_O64 : XXSYM_CC_MIPS_O32;
+}
+
+bool xxsym_s_elf_mips_fp64(const uint8_t *bytes, size_t n)
+{
+    xx_query_image image;
+    xxsym_calling_convention cc = xxsym_s_elf_mips_cc(bytes, n);
+    uint64_t i;
+    if (cc != XXSYM_CC_MIPS_O32 && cc != XXSYM_CC_MIPS_EABI)
+    {
+        return false;
+    }
+    if (bytes[4] != 1)
+    {
+        return false;
+    }
+    /* EF_MIPS_FP64 (older toolchains). */
+    if (xx_query_read_uint(bytes + 36, 4, bytes[5] == 2) & UINT32_C(0x200))
+    {
+        return true;
+    }
+    if (xx_query_elf_open(bytes, n, &image) != 0)
+    {
+        return false;
+    }
+    /* SHT_MIPS_ABIFLAGS: Elf_MIPS_ABIFlags_v0 fp_abi at byte 7;
+     * Val_GNU_MIPS_ABI_FP_64 = 6, FP_64A = 7. FPXX (5) stays FR=0. */
+    for (i = 0; i < image.section_count && i < 65536; ++i)
+    {
+        xx_query_section section;
+        if (xx_query_elf_section(&image, i, &section) != 0)
+        {
+            return false;
+        }
+        if (section.type == UINT32_C(0x7000002a) && section.size >= 24 &&
+            xx_query_span(n, section.offset, 24))
+        {
+            uint8_t fp_abi = bytes[section.offset + 7];
+            return fp_abi == 6 || fp_abi == 7;
+        }
+    }
+    return false;
+}
+
+xxsym_calling_convention xxsym_s_mips_cc(const xxsym_s_native *s)
+{
+    if (s->info.machine != XXSYM_MACHINE_MIPS32 && s->info.machine != XXSYM_MACHINE_MIPS64)
+    {
+        return XXSYM_CC_UNKNOWN;
+    }
+    if (s->mips_cc != XXSYM_CC_UNKNOWN)
+    {
+        return s->mips_cc;
+    }
+    /* PE/PDB MIPS follows the o32 convention; ELF always sets mips_cc. */
+    return s->info.machine == XXSYM_MACHINE_MIPS32 ? XXSYM_CC_MIPS_O32
+           : s->info.address_size == 8           ? XXSYM_CC_MIPS_N64
+                                                 : XXSYM_CC_MIPS_N32;
+}
+
 xxsym_status xxsym_s_metadata(xxsym_s_native *s, const void *bytes, size_t n, uint32_t slice)
 {
     xx_query_image image;
@@ -38,6 +132,8 @@ xxsym_status xxsym_s_metadata(xxsym_s_native *s, const void *bytes, size_t n, ui
             if (image.address_size == 8 || (flags & UINT32_C(0x20)) ||
                 (flags & UINT32_C(0xf000)) == UINT32_C(0x2000) ||
                 (flags & UINT32_C(0xf000)) == UINT32_C(0x4000)) s->info.machine = XXSYM_MACHINE_MIPS64;
+            s->mips_cc = xxsym_s_elf_mips_cc((const uint8_t *)bytes, n);
+            s->mips_fp64 = s->info.machine == XXSYM_MACHINE_MIPS32 && xxsym_s_elf_mips_fp64((const uint8_t *)bytes, n);
         }
         return XXSYM_OK;
     }

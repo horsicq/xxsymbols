@@ -28,6 +28,7 @@ typedef struct ev_state
      * DW_OP_entry_value blocks and call-site values. Nested evaluations copy
      * this state, so the count follows every path and bounds the C stack. */
     unsigned nesting;
+    bool mips_fp64; /* o32 FR=1: DWARF 32-63 name 64-bit FPRs */
 } ev_state;
 enum { EV_MAX_NESTING = 16 };
 
@@ -155,6 +156,19 @@ static xxsym_status ev_eval(ev_state *, const xxsym_location *, xxsym_eval_resul
 static xxsym_status ev_reg(ev_state *, xxsym_reg_desc, xxsym_eval_result *);
 static xxsym_status ev_init(const xxsym_module *, const xxsym_eval_context *, xxsym_eval_context *, ev_state *);
 static xxsym_status ev_location(ev_state *, const xxsym_loc_list *, xxsym_eval_result *);
+/* DWARF register number to descriptor. In an o32 FR=1 module (-mfp64)
+ * every FPR is 64 bits wide, so DWARF 32-63 select the whole register
+ * rather than the generic MIPS32 32-bit slice. */
+static xxsym_status ev_dwarf_reg(const ev_state *s, uint32_t number, xxsym_reg_desc *out)
+{
+    xxsym_status st = xxsym_reg_from_dwarf(s->info.machine, number, out);
+    if (st == XXSYM_OK && s->mips_fp64 && s->info.machine == XXSYM_MACHINE_MIPS32 &&
+        out->reg >= XXSYM_REG_MIPS_F0 && out->reg <= XXSYM_REG_MIPS_F31)
+    {
+        out->bit_width = 64;
+    }
+    return st;
+}
 static xxsym_status ev_cfa(ev_state *s, uint64_t *value)
 {
     xxsym_unwind_info row;
@@ -857,6 +871,8 @@ static xxsym_status ev_call_site(ev_state *s, uint32_t dwarf_register, uint64_t 
     sub.c = &frame;
     sub.module = caller;
     sub.dwarf = dwarf;
+    /* The caller module decides its own FPR width (o32 FR=1 or not). */
+    sub.mips_fp64 = ((const xxsym_s_native *)dwarf)->mips_fp64;
     sub.has_cfa = frame.has_cfa;
     sub.cfa = frame.cfa;
     sub.computing_cfa = false;
@@ -958,7 +974,7 @@ static xxsym_status ev_entry(ev_state *s, const xxsym_location *loc, const void 
     {
         xxsym_reg_desc reg;
         size_t count;
-        if (number > UINT32_MAX || xxsym_reg_from_dwarf(s->info.machine, (uint32_t)number, &reg))
+        if (number > UINT32_MAX || ev_dwarf_reg(s, (uint32_t)number, &reg))
         {
             return XXSYM_E_UNSUPPORTED;
         }
@@ -1055,7 +1071,7 @@ static xxsym_status ev_ops(ev_state *s, ev_frame *f, const xxsym_location *loc, 
             {
                 goto bad;
             }
-            if (a > UINT32_MAX || xxsym_reg_from_dwarf(s->info.machine, (uint32_t)a, &f->reg))
+            if (a > UINT32_MAX || ev_dwarf_reg(s, (uint32_t)a, &f->reg))
             {
                 st = XXSYM_E_UNSUPPORTED;
                 goto done;
@@ -1071,7 +1087,7 @@ static xxsym_status ev_ops(ev_state *s, ev_frame *f, const xxsym_location *loc, 
             {
                 goto bad;
             }
-            if (a > UINT32_MAX || xxsym_reg_from_dwarf(s->info.machine, (uint32_t)a, &f->reg))
+            if (a > UINT32_MAX || ev_dwarf_reg(s, (uint32_t)a, &f->reg))
             {
                 st = XXSYM_E_UNSUPPORTED;
                 goto done;
@@ -1525,7 +1541,7 @@ static xxsym_status ev_ops(ev_state *s, ev_frame *f, const xxsym_location *loc, 
                 {
                     goto done;
                 }
-                if (a > UINT32_MAX || xxsym_reg_from_dwarf(s->info.machine, (uint32_t)a, &typed))
+                if (a > UINT32_MAX || ev_dwarf_reg(s, (uint32_t)a, &typed))
                 {
                     st = XXSYM_E_UNSUPPORTED;
                     goto done;
@@ -2095,6 +2111,7 @@ static xxsym_status ev_init(const xxsym_module *m, const xxsym_eval_context *ctx
     s->read_register = ctx->read_register;
     s->register_user = ctx->user;
     s->dwarf = m ? xxsym_query_native_state(m, XXSYM_SOURCE_DWARF) : NULL;
+    s->mips_fp64 = s->dwarf && ((const xxsym_s_native *)s->dwarf)->mips_fp64;
     s->width = ctx->address_size ? ctx->address_size : s->info.address_size;
     if (s->width != 1 && s->width != 2 && s->width != 4 && s->width != 8)
     {

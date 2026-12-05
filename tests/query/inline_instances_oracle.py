@@ -206,8 +206,9 @@ def pdb(exe,path):
     result=ours(exe,'pdb',path)
     actual=Counter((x['physical'],(x['origin']&((1<<56)-1))-0x40000000000000,x['depth'],x['entry'],x['ranges']) for x in result)
     assert listed and actual==listed,('PDB mismatch',listed-actual,actual-listed)
-    llvm=Path(r'F:\dev\llvm\22.1.8\bin\llvm-pdbutil.exe')
-    if llvm.exists():
+    # Optional cross-check: argv[2] is CMake's XXSYMBOLS_TEST_LLVM_PDBUTIL (absent: no llvm-pdbutil comparison).
+    llvm=Path(sys.argv[2]) if len(sys.argv)>2 else None
+    if llvm and llvm.exists():
         text=run([llvm,'dump','-symbols',path]); (OUT/('llvm-pdbutil-'+path.name+'.txt')).write_text(text)
         # LLVM may reject the intentionally minimum-length deep S_INLINESITE2.
         count=sum('S_INLINESITE ' in line or 'S_INLINESITE2 ' in line for line in text.splitlines())

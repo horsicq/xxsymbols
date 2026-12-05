@@ -18,7 +18,11 @@ typedef uint64_t xxsym_mapping_id;
 typedef enum xxsym_calling_convention {
     XXSYM_CC_UNKNOWN, XXSYM_CC_CDECL, XXSYM_CC_STDCALL, XXSYM_CC_FASTCALL,
     XXSYM_CC_THISCALL, XXSYM_CC_VECTORCALL, XXSYM_CC_CLRCALL,
-    XXSYM_CC_WIN64, XXSYM_CC_SYSV_AMD64, XXSYM_CC_AAPCS, XXSYM_CC_AAPCS64
+    XXSYM_CC_WIN64, XXSYM_CC_SYSV_AMD64, XXSYM_CC_AAPCS, XXSYM_CC_AAPCS64,
+    /* MIPS ABIs (appended in ABI 3): o32 (also Windows MIPS PE/PDB), n32,
+     * n64, ELF32 o64, and EABI (EABI32 and EABI64). */
+    XXSYM_CC_MIPS_O32, XXSYM_CC_MIPS_N32, XXSYM_CC_MIPS_N64,
+    XXSYM_CC_MIPS_O64, XXSYM_CC_MIPS_EABI
 } xxsym_calling_convention;
 typedef enum xxsym_source {
     XXSYM_SOURCE_NONE = 0, XXSYM_SOURCE_PDB = 1, XXSYM_SOURCE_DWARF = 2,
@@ -741,6 +745,14 @@ XXSYM_API xxsym_status xxsym_variable_get_locations_ex(const xxsym_variable *, x
 /* Negotiated mapping outputs alongside the already negotiated inline output. */
 XXSYM_API xxsym_status xxsym_space_get_inline_frames_sized(xxsym_space *, uint64_t, uint32_t, xxsym_mapping_info *, xxsym_inline_stack_ex *);
 XXSYM_API xxsym_status xxsym_space_inline_step_out_sized(xxsym_space *, uint64_t, uint32_t, xxsym_mapping_info *, xxsym_inline_step_out *);
+
+/* Round 4 (DWARF): provider diagnostics recorded while the module opened, at
+ * most one per companion file: a skipped .dwp (size, package byte budget or
+ * corruption) or a loose multi-unit .dwo without exactly one matching split
+ * compile unit. fn(user, false, text) is called once per message; text is
+ * valid during the call. Diagnostics never change answers. A module without
+ * an attached DWARF provider has none; returns OK. */
+XXSYM_API xxsym_status xxsym_module_enum_diagnostics(xxsym_module *, xxsym_message_fn, void *);
 
 #ifdef __cplusplus
 }

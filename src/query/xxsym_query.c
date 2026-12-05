@@ -1811,39 +1811,79 @@ static bool adjust_query_pc(uint64_t *pc, uint32_t flags)
         --*pc;
     return true;
 }
+/* A MIPS16e/microMIPS return address carries the ISA bit (next | 1).
+ * Drop it before the one-byte return-address adjustment so the lookup
+ * lands in the call or its delay slot, not in the following instruction. */
+static bool mips_module(xxsym_module *m)
+{
+    xxsym_module_info info;
+    return m && xxsym_module_get_info(m, &info) == XXSYM_OK &&
+           (info.machine == XXSYM_MACHINE_MIPS32 || info.machine == XXSYM_MACHINE_MIPS64);
+}
+static bool adjust_module_pc(xxsym_module *m, uint64_t *pc, uint32_t flags)
+{
+    if (!(flags & ~XXSYM_PC_RETURN_ADDRESS) && (flags & XXSYM_PC_RETURN_ADDRESS) && (*pc & 1) && mips_module(m))
+        *pc &= ~UINT64_C(1);
+    return adjust_query_pc(pc, flags);
+}
+/* Mapping-selection address of a space PC. For a return address with bit 0
+ * set, the normalized MIPS lookup (pc & ~1) - 1 is tried first: when that
+ * address lies in a MIPS mapping, it is the result, so a tagged return
+ * address at the exact end of a MIPS mapping stays in that mapping even when
+ * another (MIPS or non-MIPS) mapping starts there. Otherwise the generic rule
+ * applies unchanged (ARM32 hint clears bit 0, return addresses take -1). */
+uint64_t xxsym_space_return_lookup(const xxsym_space *s, uint64_t pc, bool return_address, xxsym_machine hint)
+{
+    xxsym_mapping_info map;
+    if (hint == XXSYM_MACHINE_ARM32)
+        pc &= ~UINT64_C(1);
+    if (return_address && (pc & 1) && pc > 1 &&
+        xxsym_space_find_module(s, (pc & ~UINT64_C(1)) - 1, &map) == XXSYM_OK && mips_module(map.module))
+        return (pc & ~UINT64_C(1)) - 1;
+    if (return_address && pc)
+        --pc;
+    return pc;
+}
+static bool adjust_space_pc(xxsym_space *s, uint64_t *pc, uint32_t flags)
+{
+    if (flags & ~XXSYM_PC_RETURN_ADDRESS)
+        return false;
+    *pc = xxsym_space_return_lookup(s, *pc, (flags & XXSYM_PC_RETURN_ADDRESS) != 0, XXSYM_MACHINE_UNKNOWN);
+    return true;
+}
 xxsym_status xxsym_module_resolve_address_ex(xxsym_module *m, uint64_t pc, uint32_t flags,
                                              const xxsym_query_filter *f, xxsym_symbol_info *out)
 {
-    return adjust_query_pc(&pc, flags) ? xxsym_module_resolve_address(m, pc, f, out) : XXSYM_E_INVALID_ARGUMENT;
+    return adjust_module_pc(m, &pc, flags) ? xxsym_module_resolve_address(m, pc, f, out) : XXSYM_E_INVALID_ARGUMENT;
 }
 xxsym_status xxsym_module_addr_to_line_ex(xxsym_module *m, uint64_t pc, uint32_t flags, xxsym_line_info *out)
 {
-    return adjust_query_pc(&pc, flags) ? xxsym_module_addr_to_line(m, pc, out) : XXSYM_E_INVALID_ARGUMENT;
+    return adjust_module_pc(m, &pc, flags) ? xxsym_module_addr_to_line(m, pc, out) : XXSYM_E_INVALID_ARGUMENT;
 }
 xxsym_status xxsym_module_get_func_at_ex(xxsym_module *m, uint64_t pc, uint32_t flags, xxsym_func_info *out)
 {
-    return adjust_query_pc(&pc, flags) ? xxsym_module_get_func_at(m, pc, out) : XXSYM_E_INVALID_ARGUMENT;
+    return adjust_module_pc(m, &pc, flags) ? xxsym_module_get_func_at(m, pc, out) : XXSYM_E_INVALID_ARGUMENT;
 }
 xxsym_status xxsym_module_get_inline_stack_ex(xxsym_module *m, uint64_t pc, uint32_t flags, xxsym_inline_stack *out)
 {
-    return adjust_query_pc(&pc, flags) ? xxsym_module_get_inline_stack(m, pc, out) : XXSYM_E_INVALID_ARGUMENT;
+    return adjust_module_pc(m, &pc, flags) ? xxsym_module_get_inline_stack(m, pc, out) : XXSYM_E_INVALID_ARGUMENT;
 }
 xxsym_status xxsym_space_resolve_address_ex(xxsym_space *s, uint64_t pc, uint32_t flags,
                                             const xxsym_query_filter *f, xxsym_symbol_info *out)
 {
-    return adjust_query_pc(&pc, flags) ? xxsym_space_resolve_address(s, pc, f, out) : XXSYM_E_INVALID_ARGUMENT;
+    return adjust_space_pc(s, &pc, flags) ? xxsym_space_resolve_address(s, pc, f, out) : XXSYM_E_INVALID_ARGUMENT;
 }
 xxsym_status xxsym_space_addr_to_line_ex(xxsym_space *s, uint64_t pc, uint32_t flags, xxsym_line_info *out)
 {
-    return adjust_query_pc(&pc, flags) ? xxsym_space_addr_to_line(s, pc, out) : XXSYM_E_INVALID_ARGUMENT;
+    return adjust_space_pc(s, &pc, flags) ? xxsym_space_addr_to_line(s, pc, out) : XXSYM_E_INVALID_ARGUMENT;
 }
 xxsym_status xxsym_space_get_func_at_ex(xxsym_space *s, uint64_t pc, uint32_t flags, xxsym_space_func_info *out)
 {
-    return adjust_query_pc(&pc, flags) ? xxsym_space_get_func_at(s, pc, out) : XXSYM_E_INVALID_ARGUMENT;
+    return adjust_space_pc(s, &pc, flags) ? xxsym_space_get_func_at(s, pc, out) : XXSYM_E_INVALID_ARGUMENT;
 }
 xxsym_status xxsym_space_get_inline_stack_ex(xxsym_space *s, uint64_t pc, uint32_t flags, xxsym_space_inline_stack *out)
 {
-    return adjust_query_pc(&pc, flags) ? xxsym_space_get_inline_stack(s, pc, out) : XXSYM_E_INVALID_ARGUMENT;
+    return adjust_space_pc(s, &pc, flags) ? xxsym_space_get_inline_stack(s, pc, out) : XXSYM_E_INVALID_ARGUMENT;
 }
 xxsym_status xxsym_space_unwind_step(xxsym_space *s, const xxsym_unwind_context *ctx, xxsym_unwind_result *out)
 {
@@ -1853,11 +1893,7 @@ xxsym_status xxsym_space_unwind_step(xxsym_space *s, const xxsym_unwind_context 
     uint64_t lookup_pc;
     if (!ctx || !out || ctx->struct_size != sizeof(*ctx))
         return XXSYM_E_INVALID_ARGUMENT;
-    lookup_pc = ctx->pc;
-    if (ctx->input.machine == XXSYM_MACHINE_ARM32)
-        lookup_pc &= ~UINT64_C(1);
-    if (ctx->pc_is_return_address && lookup_pc)
-        --lookup_pc;
+    lookup_pc = xxsym_space_return_lookup(s, ctx->pc, ctx->pc_is_return_address, ctx->input.machine);
     status = xxsym_space_find_module(s, lookup_pc, &map);
     if (status != XXSYM_OK)
         return status;
@@ -2059,13 +2095,13 @@ static xxsym_status module_inline_step_out(xxsym_module *m, uint64_t rva, uint64
 }
 xxsym_status xxsym_module_get_inline_frames(xxsym_module *m, uint64_t pc, uint32_t flags, xxsym_inline_stack_ex *out)
 {
-    if (!m || !adjust_query_pc(&pc, flags))
+    if (!m || !adjust_module_pc(m, &pc, flags))
         return XXSYM_E_INVALID_ARGUMENT;
     return module_inline_frames(m, pc, m->info.load_base, out);
 }
 xxsym_status xxsym_module_inline_step_out(xxsym_module *m, uint64_t pc, uint32_t flags, xxsym_inline_step_out *out)
 {
-    if (!m || !adjust_query_pc(&pc, flags))
+    if (!m || !adjust_module_pc(m, &pc, flags))
         return XXSYM_E_INVALID_ARGUMENT;
     return module_inline_step_out(m, pc, m->info.load_base, out);
 }
@@ -2341,7 +2377,7 @@ xxsym_status xxsym_space_get_inline_frames(xxsym_space *s, uint64_t va, uint32_t
     out->count = 0;
     if (mapping)
         memset(mapping, 0, sizeof(*mapping));
-    if (!adjust_query_pc(&va, flags))
+    if (!adjust_space_pc(s, &va, flags))
         return XXSYM_E_INVALID_ARGUMENT;
     status = xxsym_space_find_module(s, va, &map);
     if (status != XXSYM_OK)
@@ -2357,7 +2393,7 @@ xxsym_status xxsym_space_inline_step_out(xxsym_space *s, uint64_t va, uint32_t f
     xxsym_status status;
     if (mapping)
         memset(mapping, 0, sizeof(*mapping));
-    if (!adjust_query_pc(&va, flags))
+    if (!adjust_space_pc(s, &va, flags))
         return XXSYM_E_INVALID_ARGUMENT;
     status = xxsym_space_find_module(s, va, &map);
     if (status != XXSYM_OK)
