@@ -177,7 +177,7 @@ xxsym_session *xxsym_open_ex(const char *path, const xxsym_open_options *options
         xx_io_device *device = xx_io_file_open(path, "rb");
         if (!device) set_error(detail, sizeof(detail), "Cannot open file");
         else {
-            session->dwarf = xxsym_dwarf_open_device(device, session->options.dwarf_qt_compat, &session->pd);
+            session->dwarf = xxsym_dwarf_open_file(path, session->options.dwarf_qt_compat, &session->pd);
             xx_io_close(device);
             if (!session->dwarf) set_error(detail, sizeof(detail), "No DWARF debug information");
         }

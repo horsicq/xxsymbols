@@ -12,6 +12,10 @@ typedef struct dw_dwp_entry
 typedef struct dw_package
 {
     struct dw_package *next;
+    struct dw_package *types;
+    const struct dw_package *parent_views; /* TU index borrows matching CU views */
+    bool types_loaded;
+    xxsym_status types_status;
     char path[4096];
     xxsym_input_image *image;
     xxsym_status status;
@@ -40,6 +44,12 @@ static void dw_packages_free(dw_state *s)
         xx_mem_free(p->owned_index);
         xxsym_input_release(p->image);
         xx_mem_free(p->entries);
+        if (p->types)
+        {
+            dw_state temporary = {0};
+            temporary.packages = p->types;
+            dw_packages_free(&temporary);
+        }
         xx_mem_free(p);
         p = next;
     }
@@ -48,7 +58,8 @@ static void dw_packages_free(dw_state *s)
 static int dw_dwp_compare(const void *a, const void *b)
 {
     const dw_dwp_entry *x = a, *y = b;
-    return x->signature < y->signature ? -1 : x->signature > y->signature;
+    if (x->signature != y->signature) return x->signature < y->signature ? -1 : 1;
+    return x->row < y->row ? -1 : x->row > y->row;
 }
 
 /* ".debug_<x>" or the GNU ".zdebug_<x>" spelling of a canonical ".debug_<x>". */
@@ -173,12 +184,33 @@ static xxsym_status dw_dwp_find(dw_package *pkg, const char *canonical, xx_query
     return XXSYM_OK;
 }
 
-static xxsym_status dw_dwp_index(dw_package *pkg, const xxsym_s_native *input, uint64_t budget)
+static bool dw_dwp_shared_view(dw_package *pkg, const char *name, xx_query_section *section, const uint8_t **data)
+{
+    const dw_package *parent = pkg->parent_views;
+    uint64_t i;
+    if (!parent) return false;
+    if (!strcmp(name, ".debug_str.dwo"))
+    {
+        *section = parent->sections[9];
+        *data = parent->data[9];
+        return *data != NULL;
+    }
+    for (i = 0; i < parent->columns; i++)
+        if (parent->names[i] && !strcmp(parent->names[i], name))
+        {
+            *section = parent->sections[i];
+            *data = parent->data[i];
+            return *data != NULL;
+        }
+    return false;
+}
+
+static xxsym_status dw_dwp_index(dw_package *pkg, const xxsym_s_native *input, uint64_t budget, bool types)
 {
     /* Only sections consumed by this reader are resolved/validated. v2 IDs 7/8
      * are macinfo/macro; v5 IDs 7/8 are macro/rnglists. Types, macro, macinfo
      * and producer extension IDs have no bearing on compile-unit lookup. */
-    static const char *const v2[] = {NULL, ".debug_info.dwo", NULL, ".debug_abbrev.dwo",
+    static const char *const v2[] = {NULL, ".debug_info.dwo", ".debug_types.dwo", ".debug_abbrev.dwo",
         ".debug_line.dwo", ".debug_loc.dwo", ".debug_str_offsets.dwo", NULL, NULL};
     static const char *const v5[] = {NULL, ".debug_info.dwo", NULL, ".debug_abbrev.dwo",
         ".debug_line.dwo", ".debug_loclists.dwo", ".debug_str_offsets.dwo", NULL, ".debug_rnglists.dwo"};
@@ -189,7 +221,7 @@ static xxsym_status dw_dwp_index(dw_package *pkg, const xxsym_s_native *input, u
     xxsym_status st;
     pkg->decoded_bytes = budget;
     if (xx_query_elf_open(input->input_bytes, input->input_size, &pkg->elf)) return XXSYM_E_BAD_FORMAT;
-    st = dw_dwp_find(pkg, ".debug_cu_index", &index, &z);
+    st = dw_dwp_find(pkg, types ? ".debug_tu_index" : ".debug_cu_index", &index, &z);
     if (st) return st;
     st = dw_dwp_view(pkg, input, &index, z, &budget, &p, &index_size, &pkg->owned_index);
     if (st) return st;
@@ -212,13 +244,16 @@ static xxsym_status dw_dwp_index(dw_package *pkg, const xxsym_s_native *input, u
     {
         uint64_t id = xx_query_read_uint(p + (size_t)(ids + i * 4), 4, pkg->elf.big_endian), j;
         const char *name = id < 9 ? (pkg->version == 2 ? v2[id] : v5[id]) : NULL;
-        if (!name) continue;
+        if (!name || (!types && id == 2) || (types && pkg->version == 2 && id == 1)) continue;
         for (j = 0; j < i; j++)
             if (xx_query_read_uint(p + (size_t)(ids + j * 4), 4, pkg->elf.big_endian) == id) return XXSYM_E_BAD_FORMAT;
-        st = dw_dwp_find(pkg, name, &pkg->sections[i], &z);
-        if (st) return st;
-        st = dw_dwp_view(pkg, input, &pkg->sections[i], z, &budget, &pkg->data[i], &pkg->sections[i].size, &pkg->owned[i]);
-        if (st) return st;
+        if (!dw_dwp_shared_view(pkg, name, &pkg->sections[i], &pkg->data[i]))
+        {
+            st = dw_dwp_find(pkg, name, &pkg->sections[i], &z);
+            if (st) return st;
+            st = dw_dwp_view(pkg, input, &pkg->sections[i], z, &budget, &pkg->data[i], &pkg->sections[i].size, &pkg->owned[i]);
+            if (st) return st;
+        }
         pkg->names[i] = name;
         for (j = 0; j < units; j++)
         {
@@ -228,10 +263,13 @@ static xxsym_status dw_dwp_index(dw_package *pkg, const xxsym_s_native *input, u
             if (off > pkg->sections[i].size || len > pkg->sections[i].size - off) return XXSYM_E_BAD_FORMAT;
         }
     }
-    st = dw_dwp_find(pkg, ".debug_str.dwo", &pkg->sections[9], &z);
-    if (st) return st;
-    st = dw_dwp_view(pkg, input, &pkg->sections[9], z, &budget, &pkg->data[9], &pkg->sections[9].size, &pkg->owned[9]);
-    if (st) return st;
+    if (!dw_dwp_shared_view(pkg, ".debug_str.dwo", &pkg->sections[9], &pkg->data[9]))
+    {
+        st = dw_dwp_find(pkg, ".debug_str.dwo", &pkg->sections[9], &z);
+        if (st) return st;
+        st = dw_dwp_view(pkg, input, &pkg->sections[9], z, &budget, &pkg->data[9], &pkg->sections[9].size, &pkg->owned[9]);
+        if (st) return st;
+    }
     pkg->decoded_bytes -= budget;
     pkg->entries = xx_mem_alloc((size_t)slots * sizeof(*pkg->entries));
     if (!pkg->entries) return XXSYM_E_OUT_OF_MEMORY;
@@ -250,7 +288,7 @@ static xxsym_status dw_dwp_index(dw_package *pkg, const xxsym_s_native *input, u
     }
     qsort(pkg->entries, pkg->entry_count, sizeof(*pkg->entries), dw_dwp_compare);
     for (i = 1; i < pkg->entry_count; i++)
-        if (pkg->entries[i-1].signature == pkg->entries[i].signature && pkg->entries[i-1].row != pkg->entries[i].row)
+        if (!types && pkg->entries[i-1].signature == pkg->entries[i].signature && pkg->entries[i-1].row != pkg->entries[i].row)
             return XXSYM_E_BAD_FORMAT; /* ambiguous signature, never pick a first row */
     return XXSYM_OK;
 }
@@ -278,8 +316,11 @@ static xxsym_status dw_dwp_reader(dw_state *s, const char *path, const xxsym_bac
         pkg = xx_mem_calloc(1, sizeof(*pkg));
         if (!pkg) return XXSYM_E_OUT_OF_MEMORY;
         memcpy(pkg->path, path, strlen(path) + 1);
-        pkg->next = owner->packages;
-        owner->packages = pkg;
+        {
+            dw_package **tail = &owner->packages;
+            while (*tail) tail = &(*tail)->next;
+            *tail = pkg;
+        }
         in.kind = XXSYM_INPUT_FILE;
         in.path = path;
         in.parent_image = owner->s.image ? owner->s.image : input->image;
@@ -288,14 +329,14 @@ static xxsym_status dw_dwp_reader(dw_state *s, const char *path, const xxsym_bac
         if (pkg->status == XXSYM_E_LIMIT) reason = "larger than max_input_bytes";
         if (!pkg->status)
         {
-            if (companion.input_size > options->max_input_bytes - owner->package_bytes)
+            if (companion.input_size > options->max_input_bytes - owner->package_bytes - owner->type_bytes)
             {
                 pkg->status = XXSYM_E_LIMIT;
                 reason = "exceeds the module's package byte budget (max_input_bytes)";
             }
             else
             {
-                pkg->status = dw_dwp_index(pkg, &companion, options->max_input_bytes - owner->package_bytes - companion.input_size);
+                pkg->status = dw_dwp_index(pkg, &companion, options->max_input_bytes - owner->package_bytes - owner->type_bytes - companion.input_size, false);
                 if (!pkg->status)
                 {
                     owner->package_bytes += companion.input_size + pkg->decoded_bytes;

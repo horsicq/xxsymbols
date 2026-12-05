@@ -1285,3 +1285,61 @@ provider, which could differ where providers overlapped.
   open, which then uses the package or skeleton-only data for that unit.
   Opening the module again takes new listings and picks the companion up.
   Nothing is cached across opens.
+
+
+## Round 5: split-DWARF type units
+
+Loose DWO files attach their single matching compile unit and their DWARF 4
+`.debug_types.dwo` / DWARF 5 `DW_UT_split_type` units. Package type contributions
+use the independent `.debug_tu_index` (v2 TYPES, v5 INFO): indexes and section
+views are cached, but a TU's DIEs are decoded only when a signature references
+it. Referenced types can themselves reference other signatures, including
+cycles. Unreferenced corrupt TU bodies do not affect a package's usable CUs.
+
+Each imported unit retains decoded strings, local references, block bytes and
+tree links from its original context. Equal offsets from different DWO files
+cannot alias. Imports allocate and validate before committing; failed opens
+publish no module. Retained loose input bytes, package bytes/decompression
+and imported type bytes/strings share the companion `max_input_bytes` budget; imported DIEs count
+toward `max_records`. Cancellation and allocation failures propagate as
+`CANCELLED` / `OUT_OF_MEMORY`; type-attachment limits propagate as `LIMIT`.
+
+Signature precedence is deterministic: the destination reader's own type unit,
+then the main/skeleton image, then successfully matched loose files in skeleton
+discovery order, then successfully opened packages in discovery order. Within
+one source, the first unit wins; duplicate signature rows in a TU index choose
+the lowest row number. Content is not compared: even different definitions
+with the same signature follow this rule. Each CU can therefore retain its
+own conflicting local definition. Ambiguous CU-index rows retain the existing
+reject-and-diagnose behavior.
+
+Unusable TU indexes/contributions are reported through
+`xxsym_module_enum_diagnostics`, with the existing per-file deduplication and
+256-message bound. A loose file with corrupt type DIEs can retain its CU:
+the file's type set is dropped and references can resolve through another
+file. A malformed DWARF 5 unit header/length that prevents finding later CUs
+still fails the file. Other valid type units in that corrupt loose file are
+not recovered individually.
+
+File-backed DWARF sessions and `xxsym_dwarf_open_file(..., false, ...)` also
+compose the split units for ctype, inspection and default declaration export.
+The document bridge gives these decoded units one unique INFO offset space;
+its exposed section bytes are an inspection view, not serialized DWARF.
+Pathless device opens have no companion path. Qt-compatible opens/export keep
+their historical raw-file contract. Imported absolute DIE references outside
+their original unit are rejected; cross-unit type references use signatures.
+The composite document has one signature namespace. Collision precedence is
+the raw main image first, then the completed primary reader, then split readers
+in skeleton discovery order; within each reader, its first definition wins.
+All composite references to a colliding signature use that winning definition,
+including references from a later CU with a different local query definition.
+This applies to inspection, ctype and declaration/header exports. Query readers
+retain the per-CU local precedence described above. No content comparison is made.
+Repeated exports of the same input and options are byte-for-byte deterministic.
+
+Document completion discovers split contexts separately from query record
+population and resolves them only when type units exist. Without TUs, implicit
+absent, corrupt or oversized CU-only companions retain the successful raw-reader
+open and its exports; allocation failures and explicit cancellation still fail.
+
+No public xxsymbols layout, prototype, enum, ABI version or export changes.

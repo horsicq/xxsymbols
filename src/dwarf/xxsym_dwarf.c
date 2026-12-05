@@ -1,6 +1,7 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com>
  * SPDX-License-Identifier: MIT */
 #include "xxsymbols/xxsym_dwarf.h"
+#include "../query/dwarf/xxsym_dwarf_document_private.h"
 #include <stdio.h>
 #include <string.h>
 bool xxsym_dwarf_supported_container(const uint8_t *magic)
@@ -28,20 +29,25 @@ bool xxsym_dwarf_supported_container(const uint8_t *magic)
 xx_dwarf *xxsym_dwarf_open_device(xx_io_device *device, bool qt_compat, xx_pd_struct *pd)
 {
     uint8_t magic[4];
+    xx_dwarf_open_status status;
     if (!device || xx_io_seek64(device, 0, SEEK_SET) < 0) return NULL;
     if (qt_compat) {
         size_t count = xx_io_read(device, magic, 4);
         xx_io_seek64(device, 0, SEEK_SET);
         if (count != 4 || !xxsym_dwarf_supported_container(magic)) return NULL;
-        return xx_dwarf_open_unrelocated(device, pd);
+        return xx_dwarf_open_unrelocated_checked(device, pd, &status);
     }
-    return xx_dwarf_open(device, pd);
+    return xx_dwarf_open_checked(device, pd, &status);
 }
 xx_dwarf *xxsym_dwarf_open_file(const char *path, bool qt_compat, xx_pd_struct *pd)
 {
     xx_io_device *device = path ? xx_io_file_open(path, "rb") : NULL;
     xx_dwarf *dwarf = device ? xxsym_dwarf_open_device(device, qt_compat, pd) : NULL;
     if (device) xx_io_close(device);
+    if (dwarf && !qt_compat && !xxsym_dwarf_complete_document(dwarf, path, pd)) {
+        xx_dwarf_free(dwarf);
+        dwarf = NULL;
+    }
     return dwarf;
 }
 void xxsym_dwarf_get_info(const xx_dwarf *dwarf, xxsym_dwarf_info *out)

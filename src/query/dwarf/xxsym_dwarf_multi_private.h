@@ -83,18 +83,18 @@ static xxsym_status dw_merge_types(dw_state *s)
 static xxsym_status dw_split_multi(dw_state *s, const xxsym_backend_input *input, const xxsym_module_options *options)
 {
     xxsym_backend_input shared_input = *input;
-    uint64_t units = xx_dwarf_get_number_of_units(s->dwarf);
+    uint64_t units = s->line_dwarf ? 0 : xx_dwarf_get_number_of_units(s->dwarf);
     uint64_t unit_index;
-    uint64_t type_base = s->die_count * 4 + 32;
-    size_t total_dies = s->die_count;
+    uint64_t type_base = 0;
+    size_t total_dies = 0;
+    dw_state *part;
+    xxsym_status status;
     size_t part_count = 0;
     dw_state **tail = &s->parts;
     shared_input.image = s->s.image;
     for (unit_index = 0; unit_index < units; unit_index++)
     {
-        dw_state *part;
-        xxsym_status status;
-        size_t i;
+
         const xx_dwarf_unit *unit = xx_dwarf_get_unit(s->dwarf, unit_index);
         if (!dw_unit_signature(s->dwarf, unit) || unit->unit_type == 5 || unit->unit_type == 6)
         {
@@ -120,7 +120,7 @@ static xxsym_status dw_split_multi(dw_state *s, const xxsym_backend_input *input
         xxsym_dwarf_ctype_init(&part->model);
         part->package_owner = s;
         part->windows_abi = s->windows_abi;
-        part->type_base = (uint32_t)type_base;
+        part->type_base = 0;
         part->id_base = (uint64_t)(part_count + 1) << 40;
         part->borrowed_line_dwarf = true;
         part->dwarf = s->dwarf;
@@ -141,6 +141,50 @@ static xxsym_status dw_split_multi(dw_state *s, const xxsym_backend_input *input
         *tail = part;
         tail = &part->next;
         part_count++;
+    }
+    if (s->document_only)
+    {
+        bool types = false;
+        dw_state *context = s;
+        do {
+            uint64_t n;
+            for (n = 0; n < xx_dwarf_get_number_of_units(context->dwarf); n++) {
+                const xx_dwarf_unit *u = xx_dwarf_get_unit(context->dwarf, n);
+                if (u->unit_type == 2 || u->unit_type == 6) { types = true; break; }
+            }
+            context = context == s ? s->parts : context->next;
+        } while (!types && context);
+        if (!types) {
+            dw_package *pkg;
+            for (pkg = s->packages; pkg; pkg = pkg->next) {
+                xx_query_section index = {0};
+                bool compressed;
+                if (!pkg->status && !dw_dwp_find(pkg, ".debug_tu_index", &index, &compressed) && index.size) {
+                    types = true;
+                    break;
+                }
+            }
+        }
+        /* CU-only documents never run query population or type completion. */
+        if (!types) return XXSYM_OK;
+    }
+    status = dw_resolve_types(s, s->dwarf);
+    if (status) return status;
+    for (part = s->parts; part; part = part->next)
+    {
+        status = dw_resolve_types(part, part->dwarf);
+        if (status) return status;
+    }
+    if (s->document_only) return XXSYM_OK;
+    status = dw_populate(s, s->s.input_bytes, false);
+    if (status) return status;
+    total_dies = s->die_count;
+    type_base = s->die_count * 4 + 32;
+    for (part = s->parts; part; part = part->next)
+    {
+        size_t i;
+        if (type_base > UINT32_MAX - 32u) return XXSYM_E_LIMIT;
+        part->type_base = (uint32_t)type_base;
         status = dw_populate(part, NULL, true);
         if (status)
         {
@@ -183,7 +227,6 @@ static xxsym_status dw_split_multi(dw_state *s, const xxsym_backend_input *input
          * index, which the children borrow. */
         xxsym_s_interval *line_index = s->s.line_index;
         xxsym_s_interval *rebuilt_lines;
-        xxsym_status status;
         xx_mem_free(s->s.symbol_index);
         xx_mem_free(s->s.rva_index);
         s->s.symbol_index = NULL;

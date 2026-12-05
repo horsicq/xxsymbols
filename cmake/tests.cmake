@@ -947,3 +947,24 @@ get_property(_xxsym_skipped_tests GLOBAL PROPERTY XXSYMBOLS_SKIPPED_TESTS)
 list(REMOVE_DUPLICATES _xxsym_skipped_tests)
 list(LENGTH _xxsym_skipped_tests _xxsym_skipped_count)
 message(STATUS "xxsymbols: ${_xxsym_skipped_count} tests skipped for missing tools: ${_xxsym_skipped_tests}")
+
+# Round 5 split-DWARF type units: compiled fixtures, independent oracle,
+# module/ctype consumers and allocation-failure sweeps of loose/package opens.
+if(Python3_Interpreter_FOUND AND XXSYMBOLS_TEST_CLANG)
+    add_executable(xxsymbols_dwarf_tu tests/query/dwarf_tu/test_tu.c)
+    target_link_libraries(xxsymbols_dwarf_tu PRIVATE ${_test_library})
+    xxsymbols_warnings(xxsymbols_dwarf_tu)
+    if(XXSYMBOLS_OOM_TESTS)
+        target_compile_definitions(xxsymbols_dwarf_tu PRIVATE XXSYM_TU_OOM)
+    endif()
+    if(WIN32)
+        add_custom_command(TARGET xxsymbols_dwarf_tu POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_dwarf_tu>
+                $<TARGET_FILE_DIR:xxsymbols_dwarf_tu> COMMAND_EXPAND_LISTS)
+    endif()
+    get_filename_component(_tu_llvm "${XXSYMBOLS_TEST_CLANG}" DIRECTORY)
+    add_test(NAME xxsymbols_dwarf_tu COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/dwarf_tu/fixtures.py" check $<TARGET_FILE:xxsymbols_dwarf_tu>
+        "${CMAKE_CURRENT_BINARY_DIR}/tu-fixtures" "${_tu_llvm}")
+    set_tests_properties(xxsymbols_dwarf_tu PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+endif()

@@ -11,6 +11,7 @@
 #include "xxfclib/algo/deflate/xx_deflate.h"
 #include "xxfclib/algo/zstd/xx_zstd.h"
 #include "xxsym_dwarf_probe_private.h"
+#include "../../../../xxfclib/src/formats/executable/dwarf/xx_dwarf_import_private.h"
 #include <stdarg.h>
 #include <string.h>
 #include <stdio.h>
@@ -31,6 +32,13 @@ typedef struct dw_expr_context
     uint32_t unit_index;
 } dw_expr_context;
 
+typedef struct dw_type_source
+{
+    struct dw_type_source *next;
+    xx_dwarf *reader;
+    char path[4096];
+} dw_type_source;
+
 typedef struct dw_state
 {
     xxsym_s_native s;
@@ -43,6 +51,7 @@ typedef struct dw_state
     xx_io_device *debug_device;
     xxsym_input_image *debug_image;
     bool windows_abi;
+    bool document_only; /* discover type contexts without query record population */
     bool has_skeleton_base;
     uint64_t skeleton_base;
     uint64_t skeleton_unit, id_base;
@@ -52,6 +61,8 @@ typedef struct dw_state
     struct dw_state *package_owner;
     struct dw_package *packages;
     uint64_t package_bytes;
+    dw_type_source *type_sources, **type_tail;
+    uint64_t type_bytes;
     uint64_t gnu_ranges_base;
 
     dw_expr_context *expr_contexts; /* lazily, one per unit */
@@ -1117,6 +1128,13 @@ static void dw_destroy(xxsym_s_native *native)
     xxsym_dwarf_ctype_free(&s->model);
     xx_dwarf_free(s->dwarf);
     dw_packages_free(s);
+    while (s->type_sources)
+    {
+        dw_type_source *next = s->type_sources->next;
+        xx_dwarf_free(s->type_sources->reader);
+        xx_mem_free(s->type_sources);
+        s->type_sources = next;
+    }
     if (!s->borrowed_line_dwarf)
     {
         xx_dwarf_free(s->line_dwarf);
@@ -1556,6 +1574,7 @@ static const xx_dwarf_unit *dw_loose_unit(const xx_dwarf *reader, uint64_t signa
 }
 
 #include "xxsym_dwarf_dwp_private.h"
+#include "xxsym_dwarf_types_private.h"
 
 static xxsym_status dw_split(dw_state *s, const xxsym_backend_input *input, const xxsym_module_options *options, uint64_t unit_index)
 {
@@ -1601,6 +1620,7 @@ static xxsym_status dw_split(dw_state *s, const xxsym_backend_input *input, cons
         xx_dwarf *combined = NULL;
         xxsym_status status;
         xx_dwarf_open_status reader_status = XX_DWARF_OPEN_OK;
+        bool type_limit = false;
         bool package = attempt >= options->debug_search_path_count + 3;
         if (package)
         {
@@ -1669,25 +1689,32 @@ static xxsym_status dw_split(dw_state *s, const xxsym_backend_input *input, cons
         }
         if (!status)
         {
-            /* A loose .dwo with several units (type units next to the
-             * compile unit) attaches its one matching split compile unit, as
-             * the package path selects one contribution; type units are not
-             * attached. A multi-unit file without exactly one match is
-             * reported once and skipped. */
+            /* Select exactly one split CU. Type units retain their original
+             * contexts and are imported below; other CUs cannot contribute
+             * records to this skeleton. Ambiguous CU matches are diagnosed. */
             const xx_dwarf_unit *only = NULL;
             bool attach = false;
             if (!package)
             {
                 split = xx_dwarf_open_fat_slice_checked(companion.device, 0, NULL, &reader_status);
+                if (!split && reader_status != XX_DWARF_OPEN_OUT_OF_MEMORY)
+                {
+                    split = xx_dwarf_open_compile_units_checked(companion.device, &reader_status);
+                    if (split)
+                        status = dw_note(owner, path, "unusable loose type contributions; compile-unit data retained, signatures may resolve from other files");
+                }
                 if (!split || !xx_dwarf_get_number_of_units(split))
                     status = reader_status == XX_DWARF_OPEN_OUT_OF_MEMORY ? XXSYM_E_OUT_OF_MEMORY : dw_failed_reader(companion.input_bytes, companion.input_size, options->fat_slice);
             }
+            if (!status && split && !xx_dwarf_type_units_valid(split))
+                status = dw_note(owner, path, "unusable loose type contributions; compile-unit data retained, signatures may resolve from other files");
             if (!status && split)
             {
                 uint64_t units = xx_dwarf_get_number_of_units(split);
                 if (units == 1)
                 {
-                    attach = dw_unit_signature(split, xx_dwarf_get_unit(split, 0)) == signature && dw_split_kind(split);
+                    only = xx_dwarf_get_unit(split, 0);
+                    attach = dw_unit_signature(split, only) == signature && dw_split_kind(split);
                 }
                 else if (units > 1 && !package)
                 {
@@ -1714,8 +1741,8 @@ static xxsym_status dw_split(dw_state *s, const xxsym_backend_input *input, cons
                                          (id == XX_DWARF_SECTION_RANGES && !xx_dwarf_get_section_data(split, (uint32_t)id, NULL));
                     uint64_t size;
                     const uint8_t *bytes;
-                    if (only && id == XX_DWARF_SECTION_TYPES)
-                        continue;
+                    if (id == XX_DWARF_SECTION_TYPES)
+                        continue; /* Imported with its own decoded context below. */
                     bytes = xx_dwarf_get_section_data(from_skeleton ? s->dwarf : split, (uint8_t)id, &size);
                     if (only && id == XX_DWARF_SECTION_INFO)
                     {
@@ -1764,6 +1791,41 @@ static xxsym_status dw_split(dw_state *s, const xxsym_backend_input *input, cons
                 }
             }
         }
+        if (combined && !package && (!owner->document_only || dw_has_type_units(split)))
+        {
+            uint64_t n, previous_bytes = owner->type_bytes;
+            dw_type_source *source = NULL;
+            if (companion.input_size > options->max_input_bytes - owner->package_bytes - owner->type_bytes)
+                status = XXSYM_E_LIMIT;
+            if (!status) owner->type_bytes += companion.input_size;
+            for (n = 0; !status && n < xx_dwarf_get_number_of_units(split); n++)
+            {
+                const xx_dwarf_unit *u = xx_dwarf_get_unit(split, n);
+                if (u->unit_type == 2 || u->unit_type == 6)
+                    status = dw_import_type(s, combined, split, n, path);
+            }
+            if (!status)
+            {
+                source = xx_mem_calloc(1, sizeof(*source));
+                if (!source) status = XXSYM_E_OUT_OF_MEMORY;
+            }
+            if (!status)
+            {
+                source->reader = split;
+                memcpy(source->path, path, strlen(path) + 1);
+                if (!owner->type_tail) owner->type_tail = &owner->type_sources;
+                *owner->type_tail = source;
+                owner->type_tail = &source->next;
+                split = NULL;
+            }
+            else
+            {
+                type_limit = status == XXSYM_E_LIMIT;
+                owner->type_bytes = previous_bytes;
+                xx_dwarf_free(combined);
+                combined = NULL;
+            }
+        }
         xx_dwarf_free(split);
         if (companion.device)
         {
@@ -1785,7 +1847,7 @@ static xxsym_status dw_split(dw_state *s, const xxsym_backend_input *input, cons
             s->dwarf = combined;
             return XXSYM_OK;
         }
-        if (status == XXSYM_E_OUT_OF_MEMORY || status == XXSYM_E_CANCELLED)
+        if (status == XXSYM_E_OUT_OF_MEMORY || status == XXSYM_E_CANCELLED || type_limit)
         {
             return status;
         }
@@ -1801,7 +1863,10 @@ static xxsym_status dw_split(dw_state *s, const xxsym_backend_input *input, cons
      * line table and ranges stay usable). An oversized or corrupt one fails
      * the open: the query API has no per-unit diagnostic, and recognized
      * malformed debug data is never silently hidden. */
-    return pending;
+    /* A document already has a usable raw reader. Failed implicit CU-only
+     * companions must retain that historical success. OOM/cancellation and
+     * known TU import limits were returned above, before reaching this point. */
+    return owner->document_only ? XXSYM_OK : pending;
 }
 
 static xxsym_status dw_companion(dw_state *s, const xxsym_backend_input *in, const xxsym_module_options *o, const void *bytes)
@@ -2207,7 +2272,7 @@ fail:
 
 #include "xxsym_dwarf_multi_private.h"
 
-xxsym_status xxsym_dwarf_query_open(const xxsym_backend_input *in, const xxsym_module_options *o, xxsym_backend *out)
+static xxsym_status dw_open_context(const xxsym_backend_input *in, const xxsym_module_options *o, xxsym_backend *out, bool document_only)
 {
     static const xxsym_backend_vtable vtable = XXSYM_S_VTABLE(XXSYM_SOURCE_DWARF);
     dw_state *s;
@@ -2223,6 +2288,7 @@ xxsym_status xxsym_dwarf_query_open(const xxsym_backend_input *in, const xxsym_m
     {
         return XXSYM_E_OUT_OF_MEMORY;
     }
+    s->document_only = document_only;
     xxsym_s_init(&s->s, XXSYM_SOURCE_DWARF, o);
     xxsym_dwarf_ctype_init(&s->model);
     s->s.destroy = dw_destroy;
@@ -2275,18 +2341,10 @@ xxsym_status xxsym_dwarf_query_open(const xxsym_backend_input *in, const xxsym_m
     {
         goto fail;
     }
-    st = dw_populate(s, bytes, false);
+    st = dw_split_multi(s, in, o);
     if (st)
     {
         goto fail;
-    }
-    if (xx_dwarf_get_number_of_units(s->dwarf) > 1)
-    {
-        st = dw_split_multi(s, in, o);
-        if (st)
-        {
-            goto fail;
-        }
     }
     dw_probe_free(s->probe);
     s->probe = NULL;
@@ -2299,6 +2357,11 @@ xxsym_status xxsym_dwarf_query_open(const xxsym_backend_input *in, const xxsym_m
 fail:
     xxsym_s_close(s);
     return st;
+}
+
+xxsym_status xxsym_dwarf_query_open(const xxsym_backend_input *in, const xxsym_module_options *o, xxsym_backend *out)
+{
+    return dw_open_context(in, o, out, false);
 }
 
 /* Diagnostics of the DWARF provider (one per skipped companion file). */
@@ -2322,3 +2385,4 @@ xxsym_status xxsym_dwarf_section_view_supported(void *state)
         return XXSYM_E_NOT_IMPLEMENTED;
     return xx_dwarf_get_number_of_unhandled_relocations(s->dwarf) ? XXSYM_E_NOT_IMPLEMENTED : XXSYM_OK;
 }
+#include "xxsym_dwarf_document_private.inc"

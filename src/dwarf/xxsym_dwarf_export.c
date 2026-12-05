@@ -14,6 +14,7 @@
  */
 
 #include "xxsymbols/xxsym_dwarf_export.h"
+#include "../../../xxfclib/src/formats/executable/dwarf/xx_dwarf_import_private.h"
 #include "xxfclib/memory/xx_memory.h"
 #include "../xxsym_internal.h"
 
@@ -907,6 +908,21 @@ static int64_t xdexp_resolve_type_offset(xdexp_context_t *context, const xx_dwar
         return -1;
     }
 
+    if (!context->options.bQtCompat && xx_dwarf_has_imports(context->dwarf)) {
+        int64_t offset = xdexp_attr_ref_offset(context, attribute);
+        const xx_dwarf_die *target;
+        unsigned depth;
+        for (depth = 0; offset >= 0 && depth < 64; depth++) {
+            const xx_dwarf_attribute *signature;
+            target = xx_dwarf_find_die_at_offset(context->dwarf, XX_DWARF_SECTION_INFO, (uint64_t)offset);
+            signature = xx_dwarf_find_die_attribute(context->dwarf, target, XX_DW_AT_SIGNATURE);
+            if (!signature) return offset;
+            target = xx_dwarf_resolve_type_signature(context->dwarf, signature->unsigned_value);
+            if (!target || target->section != XX_DWARF_SECTION_INFO) return -1;
+            offset = (int64_t)target->offset;
+        }
+        return -1;
+    }
     return xdexp_attr_ref_offset(context, attribute);
 }
 
