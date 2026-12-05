@@ -1,0 +1,22 @@
+# lane-N oracle inputs (run_oracle.py): paths relative to the xxsymbols source dir;
+# "@samples/" = the CPDBRipper samples folder (--samples-dir, not part of the tree).
+tests/query/lane_n/chained-state-machine.pdb
+tests/query/lane_n/edge-debug.dll
+tests/query/lane_n/edge-debug.pdb
+tests/query/lane_n/edge-release.dll
+tests/query/lane_n/edge-release.pdb
+tests/query/lane_n/embedded-debug.dll
+tests/query/lane_n/embedded-release.dll
+tests/query/lane_n/empty-mdi.dll
+tests/query/lane_n/empty-mdi.pdb
+tests/query/lane_n/empty-methods.pdb
+tests/query/lane_n/empty-sequence-known-document.pdb
+tests/query/lane_n/omitted-heaps.pdb
+tests/query/lane_n/portable-debug.dll
+tests/query/lane_n/portable-debug.pdb
+tests/query/lane_n/portable-release.dll
+tests/query/lane_n/portable-release.pdb
+tests/query/lane_n/self-state-machine.pdb
+tests/query/lane_n/unreferenced-local.pdb
+@samples/portable_testwindow_interfaces.pdb
+@samples/portable_projfs.pdb
