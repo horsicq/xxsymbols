@@ -968,3 +968,26 @@ if(Python3_Interpreter_FOUND AND XXSYMBOLS_TEST_CLANG)
         "${CMAKE_CURRENT_BINARY_DIR}/tu-fixtures" "${_tu_llvm}")
     set_tests_properties(xxsymbols_dwarf_tu PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
 endif()
+
+# Round 6: indexed global addresses, independent ELF data oracle, API parity.
+if(Python3_Interpreter_FOUND AND XXSYMBOLS_TEST_CLANG)
+    add_executable(xxsymbols_dwarf_addrx tests/query/dwarf_addrx/test_addrx.c)
+    target_link_libraries(xxsymbols_dwarf_addrx PRIVATE ${_test_library})
+    xxsymbols_warnings(xxsymbols_dwarf_addrx)
+    if(XXSYMBOLS_OOM_TESTS)
+        target_compile_definitions(xxsymbols_dwarf_addrx PRIVATE XXSYM_ADDRX_OOM)
+    endif()
+    if(WIN32)
+        add_custom_command(TARGET xxsymbols_dwarf_addrx POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_dwarf_addrx>
+                $<TARGET_FILE_DIR:xxsymbols_dwarf_addrx> COMMAND_EXPAND_LISTS)
+    endif()
+    get_filename_component(_addrx_llvm "${XXSYMBOLS_TEST_CLANG}" DIRECTORY)
+    add_test(NAME xxsymbols_dwarf_addrx COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/dwarf_addrx/fixtures.py" $<TARGET_FILE:xxsymbols_dwarf_addrx>
+        "${CMAKE_CURRENT_BINARY_DIR}/addrx-fixtures" "${_addrx_llvm}")
+    set_tests_properties(xxsymbols_dwarf_addrx PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+    if(XXSYMBOLS_OOM_TESTS)
+        set_tests_properties(xxsymbols_dwarf_addrx PROPERTIES ENVIRONMENT "XXSYMBOLS_ADDRX_OOM=1")
+    endif()
+endif()

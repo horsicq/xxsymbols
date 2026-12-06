@@ -90,6 +90,7 @@ static xxsym_status dw_split_multi(dw_state *s, const xxsym_backend_input *input
     dw_state *part;
     xxsym_status status;
     size_t part_count = 0;
+    size_t legacy_count;
     dw_state **tail = &s->parts;
     shared_input.image = s->s.image;
     for (unit_index = 0; unit_index < units; unit_index++)
@@ -221,9 +222,19 @@ static xxsym_status dw_split_multi(dw_state *s, const xxsym_backend_input *input
             record->owner = &part->s;
         }
     }
-    if (s->parts)
+    legacy_count = s->s.count;
+    status = dw_append_indexed(s, s);
+    if (status) return status;
+    for (part = s->parts; part; part = part->next)
     {
-        /* Rebuild after adding the split records. Lines retain their existing
+        status = dw_append_indexed(part, s);
+        if (status) return status;
+    }
+    status = dw_data_sizes(s, legacy_count);
+    if (status) return status;
+    if (s->parts || s->s.count != legacy_count)
+    {
+        /* Rebuild after adding split and indexed data records. Lines retain their existing
          * index, which the children borrow. */
         xxsym_s_interval *line_index = s->s.line_index;
         xxsym_s_interval *rebuilt_lines;

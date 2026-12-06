@@ -187,6 +187,143 @@ static bool dw_address_form(uint64_t f)
     return f == XX_DW_FORM_ADDR || f == XX_DW_FORM_ADDRX || (f >= XX_DW_FORM_ADDRX1 && f <= XX_DW_FORM_ADDRX4) || f == UINT64_C(0x1f01);
 }
 
+/* A new indexed data record needs one address operation, never a value or a general
+ * expression. Use the attribute's CU, including its inherited skeleton view. */
+static bool dw_static_address(dw_state *s, const xx_dwarf_attribute *loc, uint64_t *address)
+{
+    const xx_dwarf_unit *u;
+    const uint8_t *p;
+    uint64_t index;
+    size_t at = 1;
+    dw_address context;
+    xx_dwarf_unit unit;
+    if (!loc || loc->kind != XX_DWARF_VALUE_BLOCK || !loc->data_size || loc->data_size > SIZE_MAX)
+        return false;
+    u = xx_dwarf_get_unit(s->dwarf, loc->unit_index);
+    p = xx_dwarf_get_attribute_block(s->dwarf, loc);
+    if (!u || !u->address_size || u->address_size > 8 || !p)
+        return false;
+    /* constx/GNU_const_index are constants. TLS operations (and stack_value,
+     * pieces, arithmetic, dereferences, etc.) are not static data addresses;
+     * the existing DW_OP_addr record path does not accept TLS either. */
+    if ((p[0] != 0xa1 && p[0] != 0xfb) ||
+        !xxsym_s_uleb(p, (size_t)loc->data_size, &at, &index) || at != (size_t)loc->data_size)
+        return false;
+    unit = *u;
+    if (!unit.address_base)
+    {
+        const xx_dwarf_die *root = xx_dwarf_get_die(s->dwarf, unit.die_index);
+        const xx_dwarf_attribute *gnu = xx_dwarf_find_die_attribute(s->dwarf, root, UINT64_C(0x2133));
+        if (gnu && gnu->kind == XX_DWARF_VALUE_UNSIGNED) unit.address_base = gnu->unsigned_value;
+    }
+    if (index > (UINT64_MAX - unit.address_base) / unit.address_size ||
+        unit.address_base + index * unit.address_size > SIZE_MAX) return false;
+    context.state = s;
+    context.unit = &unit;
+    context.unresolved = false;
+    return dw_addr(&context, index, address);
+}
+
+/* Read a known object extent without building the lazy ctype database. A
+ * bounded walk handles qualifiers, pointers, signatures and fixed arrays;
+ * dynamic, incomplete, cyclic or overflowing types retain unknown size (0). */
+static const xx_dwarf_die *dw_type_die(dw_state *s, const xx_dwarf_die *d)
+{
+    const xx_dwarf_attribute *a = dw_attr(s, d, XX_DW_AT_TYPE);
+    if (a && a->kind == XX_DWARF_VALUE_TYPE_SIGNATURE)
+        return xx_dwarf_resolve_type_signature(s->dwarf, a->unsigned_value);
+    if (a && a->kind == XX_DWARF_VALUE_REFERENCE)
+        return xx_dwarf_find_die_at_offset(s->dwarf, a->form == XX_DW_FORM_REF_ADDR ? XX_DWARF_SECTION_INFO : a->section,
+                                          a->unsigned_value);
+    return NULL;
+}
+
+static bool dw_size_constant(const xx_dwarf_attribute *a, uint64_t *value)
+{
+    if (!a || (a->kind != XX_DWARF_VALUE_UNSIGNED && a->kind != XX_DWARF_VALUE_SIGNED) ||
+        (a->kind == XX_DWARF_VALUE_SIGNED && a->signed_value < 0))
+        return false;
+    *value = a->kind == XX_DWARF_VALUE_SIGNED ? (uint64_t)a->signed_value : a->unsigned_value;
+    return true;
+}
+
+static uint64_t dw_object_size(dw_state *s, const xx_dwarf_die *d, unsigned depth)
+{
+    const xx_dwarf_attribute *a;
+    const xx_dwarf_die *child;
+    uint64_t size;
+    if (!d || depth >= 64) return 0;
+    a = dw_attr(s, d, XX_DW_AT_BYTE_SIZE);
+    if (dw_size_constant(a, &size)) return size;
+    switch (d->tag)
+    {
+    case XX_DW_TAG_POINTER_TYPE:
+    case XX_DW_TAG_REFERENCE_TYPE:
+    case XX_DW_TAG_RVALUE_REFERENCE_TYPE:
+    {
+        const xx_dwarf_unit *u = xx_dwarf_get_unit(s->dwarf, d->unit_index);
+        return u ? u->address_size : 0;
+    }
+    case XX_DW_TAG_ARRAY_TYPE:
+    {
+        unsigned dimensions = 0, budget = 64;
+        if (dw_attr(s, d, XX_DW_AT_BYTE_STRIDE) || dw_attr(s, d, XX_DW_AT_BIT_STRIDE)) return 0;
+        size = dw_object_size(s, dw_type_die(s, d), depth + 1);
+        if (!size) return 0;
+        child = xx_dwarf_get_die_first_child(s->dwarf, d);
+        if (!child) return 0;
+        for (; child; child = xx_dwarf_get_die_next_sibling(s->dwarf, child))
+        {
+            uint64_t count, upper, lower = 0;
+            if (!budget--) return 0;
+            if (child->tag != XX_DW_TAG_SUBRANGE_TYPE) continue;
+            if (dw_attr(s, child, XX_DW_AT_BYTE_STRIDE) || dw_attr(s, child, XX_DW_AT_BIT_STRIDE)) return 0;
+            if (++dimensions > 64) return 0;
+            a = dw_attr(s, child, XX_DW_AT_COUNT);
+            if (a)
+            {
+                if (!dw_size_constant(a, &count)) return 0;
+            }
+            else
+            {
+                a = dw_attr(s, child, XX_DW_AT_LOWER_BOUND);
+                /* A missing lower bound is zero only for the C family. */
+                if (!a)
+                {
+                    const xx_dwarf_unit *u = xx_dwarf_get_unit(s->dwarf, child->unit_index);
+                    const xx_dwarf_die *root = u ? xx_dwarf_get_die(s->dwarf, u->die_index) : NULL;
+                    uint64_t lang = root ? dw_uint(s, root, XX_DW_AT_LANGUAGE, 0) : 0;
+                    if (lang != XX_DW_LANG_C89 && lang != XX_DW_LANG_C && lang != XX_DW_LANG_C_PLUS_PLUS &&
+                        lang != XX_DW_LANG_C99 && lang != XX_DW_LANG_C_PLUS_PLUS_03 && lang != XX_DW_LANG_C_PLUS_PLUS_11 &&
+                        lang != XX_DW_LANG_C11 && lang != XX_DW_LANG_C_PLUS_PLUS_14 && lang != XX_DW_LANG_C_PLUS_PLUS_17 &&
+                        lang != XX_DW_LANG_C_PLUS_PLUS_20 && lang != XX_DW_LANG_C17 && lang != XX_DW_LANG_C_PLUS_PLUS_23 &&
+                        lang != XX_DW_LANG_C23) return 0;
+                }
+                else if (!dw_size_constant(a, &lower)) return 0;
+                if (!dw_size_constant(dw_attr(s, child, XX_DW_AT_UPPER_BOUND), &upper) || upper < lower ||
+                    upper - lower == UINT64_MAX) return 0;
+                count = upper - lower + 1;
+            }
+            if (count && size > UINT64_MAX / count) return 0;
+            size *= count;
+        }
+        return dimensions ? size : 0;
+    }
+    case XX_DW_TAG_VARIABLE:
+    case XX_DW_TAG_CONST_TYPE:
+    case XX_DW_TAG_VOLATILE_TYPE:
+    case XX_DW_TAG_RESTRICT_TYPE:
+    case XX_DW_TAG_ATOMIC_TYPE:
+    case XX_DW_TAG_TYPEDEF:
+    case XX_DW_TAG_PACKED_TYPE:
+    case XX_DW_TAG_IMMUTABLE_TYPE:
+    case XX_DW_TAG_ENUMERATION_TYPE:
+        return dw_object_size(s, dw_type_die(s, d), depth + 1);
+    default:
+        return 0;
+    }
+}
+
 static xxsym_status dw_ranges_decode(dw_state *s, const xx_dwarf_die *d, const xxsym_range **out, size_t *count)
 {
     const xx_dwarf_unit *u = xx_dwarf_get_unit(s->dwarf, d->unit_index);
@@ -2076,6 +2213,126 @@ static xxsym_status dw_companion(dw_state *s, const xxsym_backend_input *in, con
     return pending != XXSYM_OK ? pending : XXSYM_E_NOT_FOUND;
 }
 
+/* Clang describes an artificial vtable variable with a pointer type, not
+ * the complete table type. Some usable CUs also have unresolved type signatures.
+ * Where the original ELF has an exact name/address match, its object extent is
+ * authoritative. The address and the set of records still come only from DWARF.
+ * Index only new indexed-address records, so existing extents stay unchanged. */
+typedef struct dw_data_extent
+{
+    struct dw_data_extent *next;
+    xxsym_s_record *record;
+    uint64_t size;
+    bool ambiguous;
+} dw_data_extent;
+
+typedef struct dw_data_extents
+{
+    dw_state *state;
+    xxsym_s_pc_map names;
+    xxsym_status status;
+    size_t visited;
+} dw_data_extents;
+
+static uint64_t dw_data_hash(const char *name, uint64_t rva)
+{
+    uint64_t hash = UINT64_C(1469598103934665603);
+    const unsigned char *p = (const unsigned char *)name;
+    while (*p) { hash ^= *p++; hash *= UINT64_C(1099511628211); }
+    return hash ^ (rva * UINT64_C(0x9e3779b97f4a7c15));
+}
+
+static int dw_native_data_extent(void *user, const xx_query_symbol *symbol)
+{
+    dw_data_extents *c = user;
+    dw_data_extent *entry;
+    uint64_t base = c->state->s.info.preferred_base;
+    if (!(c->visited++ & 255U))
+    {
+        c->status = xxsym_s_poll(&c->state->s);
+        if (c->status) return -1;
+    }
+    if (symbol->type != 1 || !symbol->size || symbol->value < base || symbol->absolute ||
+        symbol->value < symbol->section_start || symbol->value > symbol->section_end ||
+        symbol->size > symbol->section_end - symbol->value) return 0;
+    entry = xxsym_s_pc_map_find(&c->names, dw_data_hash(symbol->name, symbol->value - base));
+    for (; entry; entry = entry->next)
+    {
+        xxsym_s_record *r = entry->record;
+        if (r->symbol.rva == symbol->value - base && !strcmp(r->symbol.raw_name, symbol->name) &&
+            symbol->size <= UINT64_MAX - r->symbol.rva)
+        {
+            if (entry->size && entry->size != symbol->size) entry->ambiguous = true;
+            entry->size = symbol->size;
+        }
+    }
+    return 0;
+}
+
+static xxsym_status dw_data_sizes(dw_state *s, size_t first)
+{
+    const xxsym_s_native *image = s->package_owner ? &s->package_owner->s : &s->s;
+    xx_query_image elf;
+    dw_data_extents context = {0};
+    dw_data_extent *entries;
+    size_t i, n = 0;
+    bool table = false;
+    if (!image->input_bytes || xx_query_elf_open(image->input_bytes, image->input_size, &elf)) return XXSYM_OK;
+    for (i = 0; i < elf.section_count; i++)
+    {
+        xx_query_section section;
+        if (xx_query_elf_section(&elf, i, &section)) return XXSYM_OK;
+        if (section.type == 2 || section.type == 11) { table = true; break; }
+    }
+    if (!table) return XXSYM_OK;
+    for (i = first; i < s->s.count; i++)
+        if (s->s.records[i].symbol.kind == XXSYM_SYM_DATA) n++;
+    if (!n) return XXSYM_OK;
+    if (n > SIZE_MAX / sizeof(*entries) || n > SIZE_MAX / (4U * (sizeof(uint64_t) + sizeof(void *))))
+        return XXSYM_E_LIMIT;
+    entries = xx_mem_calloc(n, sizeof(*entries));
+    if (!entries) return XXSYM_E_OUT_OF_MEMORY;
+    context.state = s;
+    n = 0;
+    for (i = first; i < s->s.count; i++)
+    {
+        xxsym_s_record *r = &s->s.records[i];
+        uint64_t hash;
+        if (!(i & 255U) && (context.status = xxsym_s_poll(&s->s)) != XXSYM_OK) break;
+        if (r->symbol.kind != XXSYM_SYM_DATA) continue;
+        hash = dw_data_hash(r->symbol.raw_name, r->symbol.rva);
+        entries[n].record = r;
+        entries[n].next = xxsym_s_pc_map_find(&context.names, hash);
+        context.status = xxsym_s_pc_map_put(&context.names, hash, &entries[n++]);
+        if (context.status) break;
+    }
+    if (!context.status)
+    {
+        /* Malformed/absent symbol tables are optional: retain DWARF extents.
+         * This walk is allocation-free and bounded by the validated ELF bytes. */
+        if (!xx_query_elf_symbols(&elf, image->input_size / (elf.address_size == 8 ? 24U : 16U),
+                                  dw_native_data_extent, &context))
+        {
+            for (i = 0; i < n; i++)
+            {
+                xxsym_s_record *r = entries[i].record;
+                if (!(i & 255U) && (context.status = xxsym_s_poll(&s->s)) != XXSYM_OK) break;
+                if (entries[i].size && !entries[i].ambiguous)
+                {
+                    r->symbol.size = entries[i].size;
+                    r->section_end = r->symbol.rva + entries[i].size;
+                    /* As xxsym_s_add_symbol does for a record added with this size. */
+                    if (!s->s.image_size_limit && r->section_end > s->s.info.image_size)
+                        s->s.info.image_size = r->section_end;
+                }
+            }
+        }
+    }
+    xxsym_s_pc_map_free(&context.names);
+    xx_mem_free(entries);
+    return context.status;
+}
+
 static xxsym_status dw_populate(dw_state *s, const void *bytes, bool skip_lines)
 {
     xxsym_status st;
@@ -2268,6 +2525,43 @@ static xxsym_status dw_populate(dw_state *s, const void *bytes, bool skip_lines)
     return XXSYM_OK;
 fail:
     return st;
+}
+
+/* Append after ALL primary and split-CU legacy records have been joined.
+ * IDs encode record index + 1; preserving the legacy prefix preserves IDs. */
+static xxsym_status dw_append_indexed(dw_state *context, dw_state *owner)
+{
+    size_t i;
+    for (i = 0; i < context->die_count; i++)
+    {
+        const xx_dwarf_die *d = xx_dwarf_get_die(context->dwarf, i);
+        const xx_dwarf_die *parent;
+        const xx_dwarf_attribute *loc;
+        xxsym_s_record *record;
+        uint64_t address, size;
+        unsigned depth = 0;
+        xxsym_status st = xxsym_s_poll(&owner->s);
+        if (st) return st;
+        if (d->tag != XX_DW_TAG_VARIABLE) continue;
+        parent = xx_dwarf_get_die_parent(context->dwarf, d);
+        while (parent && depth++ < 256)
+        {
+            if (parent->tag == XX_DW_TAG_SUBPROGRAM || parent->tag == XX_DW_TAG_INLINED_SUBROUTINE) break;
+            parent = xx_dwarf_get_die_parent(context->dwarf, parent);
+        }
+        if (parent) continue;
+        loc = dw_attr(context, d, XX_DW_AT_LOCATION);
+        if (!dw_static_address(context, loc, &address) || address < owner->s.info.preferred_base) continue;
+        address -= owner->s.info.preferred_base;
+        size = dw_object_size(context, d, 0);
+        if (size > UINT64_MAX - address) size = 0;
+        st = xxsym_s_add_symbol(&owner->s, dw_name(context, d, true), XXSYM_SYM_DATA, address, size, address,
+                               size ? address + size : address < UINT64_MAX ? address + 1 : address, i, &record);
+        if (st) return st;
+        record->symbol.type_id = dw_type(context, d);
+        if (context != owner) record->owner = &context->s;
+    }
+    return XXSYM_OK;
 }
 
 #include "xxsym_dwarf_multi_private.h"

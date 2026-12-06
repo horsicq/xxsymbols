@@ -207,11 +207,9 @@ def main():
             lines.append(f'FUNC {name} {value - TEXT_BASE:x} {size:x} {source_line(source, marker)}')
         value, _size, kind = symbols['g_value']
         assert kind == 1
-        version, = struct.unpack_from('>H', sections['.debug_info']['bytes'], 4)
-        if version < 5:
-            # DWARF 5 globals use DW_OP_addrx; the provider lists only DW_OP_addr
-            # globals as data symbols (pre-existing, byte-order independent).
-            lines.append(f'DATA g_value {value - TEXT_BASE:x}')
+        # Both versions now enumerate g_value: DW4 uses addr, DW5 uses addrx.
+        # The expected address still comes only from the source ELF symbol table.
+        lines.append(f'DATA g_value {value - TEXT_BASE:x}')
         value, _size, _kind = symbols['add.counter']
         lines.append(f'STATIC add counter {value - TEXT_BASE:x}')
         lines.append(f'LINE ppc32be.c {source_line(source, "return c * g_value")} add')
