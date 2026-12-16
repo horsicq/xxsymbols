@@ -2070,3 +2070,20 @@ xxsym_status xxsym_s_format(void *state, xxsym_type_id id, const char *name, cha
     memcpy(*out, text, a + 1);
     return XXSYM_OK;
 }
+
+/* Pure: no image access, so it stays with the shared native store. */
+xxsym_calling_convention xxsym_s_mips_cc(const xxsym_s_native *s)
+{
+    if (s->info.machine != XXSYM_MACHINE_MIPS32 && s->info.machine != XXSYM_MACHINE_MIPS64)
+    {
+        return XXSYM_CC_UNKNOWN;
+    }
+    if (s->mips_cc != XXSYM_CC_UNKNOWN)
+    {
+        return s->mips_cc;
+    }
+    /* PE/PDB MIPS follows the o32 convention; ELF always sets mips_cc. */
+    return s->info.machine == XXSYM_MACHINE_MIPS32 ? XXSYM_CC_MIPS_O32
+           : s->info.address_size == 8           ? XXSYM_CC_MIPS_N64
+                                                 : XXSYM_CC_MIPS_N32;
+}

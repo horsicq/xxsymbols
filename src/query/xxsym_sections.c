@@ -45,16 +45,22 @@ struct xxsym_sections
     size_t id_count[7];
 };
 typedef struct symbol_ids { uint64_t native_id; xxsym_symbol_id id; } symbol_ids;
+/* Section tables are read from ELF, Mach-O and COFF/PE images through xxfclib's
+ * query readers, compiled only with a native provider (PDB, DWARF, SYMTAB,
+ * UNWIND); without one a module has no section table (NOT_IMPLEMENTED). */
+#ifdef XXSYMBOLS_WITH_NATIVE_IMAGE
 static uint64_t read_value(const xxsym_sections *s, const uint8_t *p, unsigned n)
 {
     return xx_query_read_uint(p, n, s->image.big_endian);
 }
+#ifdef XXSYMBOLS_WITH_DWARF
 static void store_value(uint8_t *p, unsigned n, bool be, uint64_t value)
 {
     unsigned i;
     for (i = 0; i < n; ++i)
         p[be ? n - 1 - i : i] = (uint8_t)(value >> (i * 8));
 }
+#endif
 static xxsym_status section_name(section_entry *e, const char *name, size_t length)
 {
     char *copy;
@@ -280,6 +286,13 @@ static xxsym_status inventory(xxsym_sections *s)
     }
     return result < 0 ? XXSYM_E_BAD_FORMAT : XXSYM_E_NOT_IMPLEMENTED;
 }
+#else
+static xxsym_status inventory(xxsym_sections *s)
+{
+    (void)s;
+    return XXSYM_E_NOT_IMPLEMENTED;
+}
+#endif
 void xxsym_sections_close(xxsym_sections *s)
 {
     size_t i;
@@ -336,6 +349,11 @@ static section_entry *find_section(xxsym_sections *s, uint32_t index)
  * debug section offsets and legacy provider addresses never change. */
 static xxsym_status prepare_dwarf(xxsym_sections *s)
 {
+#ifndef XXSYMBOLS_WITH_DWARF
+    /* No DWARF provider: as for a module without DWARF (source bit never set). */
+    (void)s;
+    return XXSYM_E_NOT_IMPLEMENTED;
+#else
     xxsym_backend_input input = {0};
     xxsym_module_options options = s->options;
     size_t i;
@@ -440,7 +458,9 @@ unsupported:
     s->relocated = NULL;
     s->dwarf_attempted = true;
     return s->dwarf_status = XXSYM_E_NOT_IMPLEMENTED;
+#endif
 }
+#ifdef XXSYMBOLS_WITH_SYMTAB
 /* Bucket the symbol stream once; readers already provide native section IDs. */
 static int add_section_symbol(void *user, const xx_query_symbol *symbol)
 {
@@ -524,6 +544,15 @@ static xxsym_status prepare_symbols(xxsym_sections *s, section_entry *entry)
     s->symbols_status = status;
     return status == XXSYM_OK && !entry->symbols ? XXSYM_E_NOT_FOUND : status;
 }
+#else
+/* No symbol-table provider: as for a module without SYMTAB (source bit never set). */
+static xxsym_status prepare_symbols(xxsym_sections *s, section_entry *entry)
+{
+    (void)s;
+    (void)entry;
+    return XXSYM_E_NOT_IMPLEMENTED;
+}
+#endif
 static bool section_soft(xxsym_status status)
 {
     return status == XXSYM_E_NOT_FOUND || status == XXSYM_E_NOT_IMPLEMENTED || status == XXSYM_E_UNSUPPORTED;
@@ -692,6 +721,7 @@ static xxsym_status query_section(xxsym_module *m, const xxsym_section_address *
         return xxsym_module_get_func_at(m, pc, out);
     }
     status = prepare_dwarf(s);
+#ifdef XXSYMBOLS_WITH_DWARF
     if (s->format == 2 && (s->module_info.source_mask & XXSYM_SOURCE_BIT(XXSYM_SOURCE_DWARF)))
     {
         size_t i;
@@ -714,6 +744,7 @@ static xxsym_status query_section(xxsym_module *m, const xxsym_section_address *
             status = XXSYM_OK;
         }
     }
+#endif
     if (status == XXSYM_OK)
     {
         xxsym_query_filter adjusted;

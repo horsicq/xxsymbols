@@ -276,11 +276,38 @@ static xxsym_status open_input(const xxsym_backend_input *input, const xxsym_mod
     xxsym_module *m;
     xxsym_status status = XXSYM_E_NOT_IMPLEMENTED;
     size_t i;
-    static const xxsym_backend_open_fn factories[] = {xxsym_pdb_query_open, xxsym_dwarf_query_open,
-                                                      xxsym_symtab_query_open, xxsym_portable_query_open,
-                                                      xxsym_unwind_query_open
+    /* Slot i is source i + 1. A backend that is not compiled (XXSYMBOLS_WITH_*
+     * off) has no factory: its source is simply absent from every module. */
+    static const xxsym_backend_open_fn factories[SOURCE_COUNT - 1] = {
+#ifdef XXSYMBOLS_WITH_PDB
+        xxsym_pdb_query_open,
+#else
+        NULL,
+#endif
+#ifdef XXSYMBOLS_WITH_DWARF
+        xxsym_dwarf_query_open,
+#else
+        NULL,
+#endif
+#ifdef XXSYMBOLS_WITH_SYMTAB
+        xxsym_symtab_query_open,
+#else
+        NULL,
+#endif
+#ifdef XXSYMBOLS_WITH_PORTABLE_PDB
+        xxsym_portable_query_open,
+#else
+        NULL,
+#endif
+#ifdef XXSYMBOLS_WITH_UNWIND
+        xxsym_unwind_query_open,
+#else
+        NULL,
+#endif
 #ifdef XXSYMBOLS_WITH_PYTHON
-                                                      , xxsym_pyc_query_open
+        xxsym_pyc_query_open
+#else
+        NULL
 #endif
     };
     if (!out)
@@ -343,7 +370,7 @@ static xxsym_status open_input(const xxsym_backend_input *input, const xxsym_mod
     {
         xxsym_backend b;
         xxsym_status s;
-        if (!(o->source_mask & (1u << (unsigned)(i + 1))))
+        if (!factories[i] || !(o->source_mask & (1u << (unsigned)(i + 1))))
             continue;
         if (i == 2 && (!o->enable_symtab_fallback ||
             (!o->merge_symtab_gaps && (m->info.source_mask &
@@ -458,7 +485,13 @@ xxsym_status xxsym_query_pdb_frame_location(const xxsym_module *m, xxsym_symbol_
     backend = &m->backends[XXSYM_SOURCE_PDB];
     if (!backend->vtable || backend->vtable->func_by_id != xxsym_s_func_id)
         return XXSYM_E_UNAVAILABLE;
+#ifdef XXSYMBOLS_WITH_PDB
     return xxsym_s_pdb_frame_location(backend->state, id, parameter, out);
+#else
+    (void)id;
+    (void)parameter;
+    return XXSYM_E_UNAVAILABLE; /* unreachable: no PDB provider is compiled */
+#endif
 }
 void *xxsym_query_native_state(const xxsym_module *m, xxsym_source source)
 {

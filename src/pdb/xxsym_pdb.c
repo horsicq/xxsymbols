@@ -54,11 +54,6 @@ bool xxsym_pdb_probe_file(const char *path, xxsym_pdb_file_info *info, char *err
     return true;
 }
 
-void xxsym_free(void *pointer)
-{
-    xx_mem_free(pointer);
-}
-
 void xxsym_int_pdb_info(xxsym_pdb_context *context, const char *text)
 {
     if (context->message) {
@@ -478,5 +473,3 @@ char *xxsym_pdb_element_text(xxsym_pdb_context *context, uint32_t id, const xxsy
 
     return text.data;
 }
-
-const char *xxsym_version(void) { return XXSYMBOLS_VERSION_STRING; }

@@ -51,7 +51,21 @@ if(_library_type STREQUAL "SHARED_LIBRARY")
         set(_test_library xxsymbols_test_static)
     endif()
 endif()
-foreach(_test ctype ctype_walk pdb_core target session contract)
+# Tests of a backend that is not compiled are not registered (docs/BUILD.md "Backends").
+set(_core_tests ctype_walk)
+if(XXSYMBOLS_WITH_PDB OR XXSYMBOLS_WITH_DWARF)
+    list(APPEND _core_tests ctype)
+endif()
+if(XXSYMBOLS_WITH_PDB)
+    list(APPEND _core_tests pdb_core)
+endif()
+if(XXSYMBOLS_WITH_DWARF)
+    list(APPEND _core_tests target)
+endif()
+if(XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF)
+    list(APPEND _core_tests session contract)
+endif()
+foreach(_test ${_core_tests})
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${_test}.c")
         add_executable(xxsymbols_test_${_test} tests/test_${_test}.c)
         target_link_libraries(xxsymbols_test_${_test} PRIVATE ${_test_library})
@@ -79,7 +93,7 @@ foreach(_test ctype ctype_walk pdb_core target session contract)
 endforeach()
 
 # API extensions: inspect real compiler frames while fixture DLLs are running.
-if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF)
     foreach(_fixture a b)
         add_library(xxsymbols_extension_fixture_${_fixture} SHARED tests/query/extension_fixture.c)
         target_compile_options(xxsymbols_extension_fixture_${_fixture} PRIVATE /Zi /GS-)
@@ -104,25 +118,27 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
                 -Wl,--image-base,0x180000000 "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/extension_fixture.c" -o "${_extension_mingw}"
             DEPENDS tests/query/extension_fixture.c VERBATIM)
         add_custom_target(xxsymbols_extension_mingw DEPENDS "${_extension_mingw}")
-        foreach(_extension_variant static shared)
-            if(_extension_variant STREQUAL "static")
-                set(_extension_library ${_test_library})
-            elseif(TARGET xxsymbols_shared)
-                set(_extension_library xxsymbols_shared)
-            else()
-                continue()
-            endif()
-            add_executable(xxsymbols_extensions_${_extension_variant} tests/query/test_extensions.c)
-            target_link_libraries(xxsymbols_extensions_${_extension_variant} PRIVATE ${_extension_library})
-            xxsymbols_warnings(xxsymbols_extensions_${_extension_variant})
-            add_dependencies(xxsymbols_extensions_${_extension_variant} xxsymbols_extension_fixture_a
-                xxsymbols_extension_fixture_b xxsymbols_extension_mingw)
-            add_test(NAME xxsymbols_extensions_${_extension_variant} COMMAND xxsymbols_extensions_${_extension_variant}
-                $<TARGET_FILE:xxsymbols_extension_fixture_a> $<TARGET_FILE:xxsymbols_extension_fixture_b> "${_extension_mingw}")
-            add_custom_command(TARGET xxsymbols_extensions_${_extension_variant} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_extensions_${_extension_variant}>
-                    $<TARGET_FILE_DIR:xxsymbols_extensions_${_extension_variant}> COMMAND_EXPAND_LISTS)
-        endforeach()
+        if(XXSYMBOLS_WITH_UNWIND) # the live frames are unwound
+            foreach(_extension_variant static shared)
+                if(_extension_variant STREQUAL "static")
+                    set(_extension_library ${_test_library})
+                elseif(TARGET xxsymbols_shared)
+                    set(_extension_library xxsymbols_shared)
+                else()
+                    continue()
+                endif()
+                add_executable(xxsymbols_extensions_${_extension_variant} tests/query/test_extensions.c)
+                target_link_libraries(xxsymbols_extensions_${_extension_variant} PRIVATE ${_extension_library})
+                xxsymbols_warnings(xxsymbols_extensions_${_extension_variant})
+                add_dependencies(xxsymbols_extensions_${_extension_variant} xxsymbols_extension_fixture_a
+                    xxsymbols_extension_fixture_b xxsymbols_extension_mingw)
+                add_test(NAME xxsymbols_extensions_${_extension_variant} COMMAND xxsymbols_extensions_${_extension_variant}
+                    $<TARGET_FILE:xxsymbols_extension_fixture_a> $<TARGET_FILE:xxsymbols_extension_fixture_b> "${_extension_mingw}")
+                add_custom_command(TARGET xxsymbols_extensions_${_extension_variant} POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_extensions_${_extension_variant}>
+                        $<TARGET_FILE_DIR:xxsymbols_extensions_${_extension_variant}> COMMAND_EXPAND_LISTS)
+            endforeach()
+        endif()
     endif()
     add_executable(xxsymbols_extension_contract tests/query/test_extension_contract.c)
     target_link_libraries(xxsymbols_extension_contract PRIVATE ${_test_library})
@@ -152,7 +168,7 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_extension_contract>
             $<TARGET_FILE_DIR:xxsymbols_extension_contract> COMMAND_EXPAND_LISTS)
 endif()
-if(TARGET xxsymbols_shared AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_session.c")
+if(TARGET xxsymbols_shared AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_session.c" AND XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF)
     add_executable(xxsymbols_test_shared tests/test_session.c)
     target_link_libraries(xxsymbols_test_shared PRIVATE xxsymbols_shared)
     target_compile_definitions(xxsymbols_test_shared PRIVATE XXSYM_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/../../CPDBRipper/tests/data")
@@ -189,9 +205,21 @@ function(xxsymbols_add_offline_test)
     endif()
     add_test(NAME xxsymbols_pe_offline COMMAND xxsymbols_test_pe_offline)
 endfunction()
-xxsymbols_add_offline_test()
+if(XXSYMBOLS_WITH_PDB)
+    xxsymbols_add_offline_test()
+endif()
 
-foreach(_query regs dispatch lane_s lane_u lane_n lane_d)
+set(_query_tests regs dispatch lane_d)
+if(XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF AND XXSYMBOLS_WITH_SYMTAB)
+    list(APPEND _query_tests lane_s)
+endif()
+if(XXSYMBOLS_WITH_UNWIND)
+    list(APPEND _query_tests lane_u)
+endif()
+if(XXSYMBOLS_WITH_PORTABLE_PDB)
+    list(APPEND _query_tests lane_n)
+endif()
+foreach(_query ${_query_tests})
     add_executable(xxsymbols_query_${_query} tests/query/test_${_query}.c)
     target_link_libraries(xxsymbols_query_${_query} PRIVATE ${_test_library})
     xxsymbols_warnings(xxsymbols_query_${_query})
@@ -217,28 +245,32 @@ endif()
 
 # Integration review regressions exercise the dispatcher and private unwind
 # source-selection logic against the same production sources.
-add_executable(xxsymbols_query_defects tests/query/test_defects.c)
-target_link_libraries(xxsymbols_query_defects PRIVATE ${_test_library})
-xxsymbols_warnings(xxsymbols_query_defects)
-foreach(_case H1 H2 H3 M1 M2 L1 L2 L3 L5 L11 guarded-close
-        review-2.1 review-2.2 review-2.3-symbols review-2.3-lines)
-    add_test(NAME xxsymbols_defects_${_case} COMMAND xxsymbols_query_defects ${_case})
-endforeach()
-if(WIN32)
-    add_custom_command(TARGET xxsymbols_query_defects POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_query_defects>
-            $<TARGET_FILE_DIR:xxsymbols_query_defects> COMMAND_EXPAND_LISTS)
+if(XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF AND XXSYMBOLS_WITH_SYMTAB AND XXSYMBOLS_WITH_UNWIND AND XXSYMBOLS_WITH_PORTABLE_PDB)
+    add_executable(xxsymbols_query_defects tests/query/test_defects.c)
+    target_link_libraries(xxsymbols_query_defects PRIVATE ${_test_library})
+    xxsymbols_warnings(xxsymbols_query_defects)
+    foreach(_case H1 H2 H3 M1 M2 L1 L2 L3 L5 L11 guarded-close
+            review-2.1 review-2.2 review-2.3-symbols review-2.3-lines)
+        add_test(NAME xxsymbols_defects_${_case} COMMAND xxsymbols_query_defects ${_case})
+    endforeach()
+    if(WIN32)
+        add_custom_command(TARGET xxsymbols_query_defects POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_query_defects>
+                $<TARGET_FILE_DIR:xxsymbols_query_defects> COMMAND_EXPAND_LISTS)
+    endif()
 endif()
-add_executable(xxsymbols_query_integration tests/query/test_integration.c)
-target_link_libraries(xxsymbols_query_integration PRIVATE ${_test_library})
-xxsymbols_warnings(xxsymbols_query_integration)
-foreach(_case history ranges names status inline bridge)
-    add_test(NAME xxsymbols_integration_${_case} COMMAND xxsymbols_query_integration ${_case})
-endforeach()
-if(WIN32)
-    add_custom_command(TARGET xxsymbols_query_integration POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_query_integration>
-            $<TARGET_FILE_DIR:xxsymbols_query_integration> COMMAND_EXPAND_LISTS)
+if(XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF AND XXSYMBOLS_WITH_SYMTAB AND XXSYMBOLS_WITH_UNWIND)
+    add_executable(xxsymbols_query_integration tests/query/test_integration.c)
+    target_link_libraries(xxsymbols_query_integration PRIVATE ${_test_library})
+    xxsymbols_warnings(xxsymbols_query_integration)
+    foreach(_case history ranges names status inline bridge)
+        add_test(NAME xxsymbols_integration_${_case} COMMAND xxsymbols_query_integration ${_case})
+    endforeach()
+    if(WIN32)
+        add_custom_command(TARGET xxsymbols_query_integration POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_query_integration>
+                $<TARGET_FILE_DIR:xxsymbols_query_integration> COMMAND_EXPAND_LISTS)
+    endif()
 endif()
 
 # Lane S's hostile review cases are independent CTest processes. Generate
@@ -252,35 +284,41 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/defect_companions.py" "${_defect_dir}"
         DEPENDS tests/query/defect_companions.py tests/query/lane_s/review_fixtures.py VERBATIM)
     add_custom_target(xxsymbols_defect_fixtures DEPENDS "${_defect_dir}/plain.elf")
-    add_executable(xxsymbols_defect_dwarf tests/query/test_defect_dwarf.c)
-    target_link_libraries(xxsymbols_defect_dwarf PRIVATE ${_test_library})
-    xxsymbols_warnings(xxsymbols_defect_dwarf)
-    add_dependencies(xxsymbols_defect_dwarf xxsymbols_defect_fixtures)
-    add_executable(xxsymbols_defect_portable tests/query/test_defect_portable.c)
-    target_link_libraries(xxsymbols_defect_portable PRIVATE ${_test_library})
-    xxsymbols_warnings(xxsymbols_defect_portable)
-    add_dependencies(xxsymbols_defect_portable xxsymbols_defect_fixtures)
-    foreach(_case missing other-format identity implicit-limit corrupt mismatch-only)
-        add_test(NAME xxsymbols_defects_portable_${_case} COMMAND xxsymbols_defect_portable ${_case} "${_defect_dir}")
-        set_tests_properties(xxsymbols_defects_portable_${_case} PROPERTIES SKIP_RETURN_CODE 77)
-    endforeach()
-    foreach(_case 1.1 1.2 1.3 1.4 3.1-valid 3.1-lines M3 M6 5.1 review-3.1
-            review-5.1-lines review-5.1-zlines review-5.1-macho-info review-5.1-macho-line
-            review-5.1-macho-zinfo review-5.1-macho-zline review-5.1-valid)
-        add_test(NAME xxsymbols_defects_dw_${_case} COMMAND xxsymbols_defect_dwarf ${_case} "${_defect_dir}")
-    endforeach()
-    if(WIN32)
-        add_custom_command(TARGET xxsymbols_defect_portable POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_defect_portable>
-                $<TARGET_FILE_DIR:xxsymbols_defect_portable> COMMAND_EXPAND_LISTS)
-        add_custom_command(TARGET xxsymbols_defect_dwarf POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_defect_dwarf>
-                $<TARGET_FILE_DIR:xxsymbols_defect_dwarf> COMMAND_EXPAND_LISTS)
+    if(XXSYMBOLS_WITH_DWARF)
+        add_executable(xxsymbols_defect_dwarf tests/query/test_defect_dwarf.c)
+        target_link_libraries(xxsymbols_defect_dwarf PRIVATE ${_test_library})
+        xxsymbols_warnings(xxsymbols_defect_dwarf)
+        add_dependencies(xxsymbols_defect_dwarf xxsymbols_defect_fixtures)
+        foreach(_case 1.1 1.2 1.3 1.4 3.1-valid 3.1-lines M3 M6 5.1 review-3.1
+                review-5.1-lines review-5.1-zlines review-5.1-macho-info review-5.1-macho-line
+                review-5.1-macho-zinfo review-5.1-macho-zline review-5.1-valid)
+            add_test(NAME xxsymbols_defects_dw_${_case} COMMAND xxsymbols_defect_dwarf ${_case} "${_defect_dir}")
+        endforeach()
+        if(WIN32)
+            add_custom_command(TARGET xxsymbols_defect_dwarf POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_defect_dwarf>
+                    $<TARGET_FILE_DIR:xxsymbols_defect_dwarf> COMMAND_EXPAND_LISTS)
+        endif()
+    endif()
+    if(XXSYMBOLS_WITH_PORTABLE_PDB)
+        add_executable(xxsymbols_defect_portable tests/query/test_defect_portable.c)
+        target_link_libraries(xxsymbols_defect_portable PRIVATE ${_test_library})
+        xxsymbols_warnings(xxsymbols_defect_portable)
+        add_dependencies(xxsymbols_defect_portable xxsymbols_defect_fixtures)
+        foreach(_case missing other-format identity implicit-limit corrupt mismatch-only)
+            add_test(NAME xxsymbols_defects_portable_${_case} COMMAND xxsymbols_defect_portable ${_case} "${_defect_dir}")
+            set_tests_properties(xxsymbols_defects_portable_${_case} PROPERTIES SKIP_RETURN_CODE 77)
+        endforeach()
+        if(WIN32)
+            add_custom_command(TARGET xxsymbols_defect_portable POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_defect_portable>
+                    $<TARGET_FILE_DIR:xxsymbols_defect_portable> COMMAND_EXPAND_LISTS)
+        endif()
     endif()
 endif()
 # Mach-O "__zdebug_*" (zlib-gnu) sections: real clang Mach-O objects and their
 # compressed twins must give identical DWARF answers; damaged twins BAD_FORMAT.
-if(Python3_Interpreter_FOUND)
+if(Python3_Interpreter_FOUND AND XXSYMBOLS_WITH_DWARF)
     set(_zdebug_src "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/zdebug")
     set(_zdebug_dir "${CMAKE_CURRENT_BINARY_DIR}/zdebug-fixtures")
     set(_zdebug_stems macho__x86_64-apple-macos11__dw5__O0 macho__arm64-apple-macos11__dw4__O2
@@ -328,42 +366,50 @@ if(Python3_Interpreter_FOUND)
         DEPENDS tests/query/lane_s/review_generate.py tests/query/lane_s/review_fixtures.py
             tests/query/lane_s/fixture.c tests/query/integration_fixture.c VERBATIM)
     add_custom_target(xxsymbols_review_fixtures DEPENDS "${_review_dir}/generated.stamp")
-    add_dependencies(xxsymbols_query_integration xxsymbols_review_fixtures)
-    if(WIN32)
-    add_executable(xxsymbols_query_s_review tests/query/lane_s/review_cases.c)
-    add_dependencies(xxsymbols_query_s_review xxsymbols_review_fixtures)
-    target_link_libraries(xxsymbols_query_s_review PRIVATE ${_test_library})
-    else()
-        add_executable(xxsymbols_query_s_review tests/query/review_skip.c)
+    if(TARGET xxsymbols_query_integration)
+        add_dependencies(xxsymbols_query_integration xxsymbols_review_fixtures)
+    endif()
+    if(XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF AND XXSYMBOLS_WITH_SYMTAB AND XXSYMBOLS_WITH_UNWIND)
+        if(WIN32)
+        add_executable(xxsymbols_query_s_review tests/query/lane_s/review_cases.c)
+        add_dependencies(xxsymbols_query_s_review xxsymbols_review_fixtures)
+        target_link_libraries(xxsymbols_query_s_review PRIVATE ${_test_library})
+        else()
+            add_executable(xxsymbols_query_s_review tests/query/review_skip.c)
+        endif()
     endif()
 else()
-    add_executable(xxsymbols_query_s_review tests/query/review_skip.c)
+    if(XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF AND XXSYMBOLS_WITH_SYMTAB AND XXSYMBOLS_WITH_UNWIND)
+        add_executable(xxsymbols_query_s_review tests/query/review_skip.c)
+    endif()
 endif()
-xxsymbols_warnings(xxsymbols_query_s_review)
-foreach(_case companion companion_search companion_policy)
-    add_test(NAME xxsymbols_integration_${_case} COMMAND xxsymbols_query_integration ${_case} "${_review_dir}/frame-x86.exe")
-    set_tests_properties(xxsymbols_integration_${_case} PROPERTIES SKIP_RETURN_CODE 77)
-endforeach()
-add_test(NAME xxsymbols_integration_real_dispatch COMMAND xxsymbols_query_integration real_dispatch "${_review_dir}")
-set_tests_properties(xxsymbols_integration_real_dispatch PROPERTIES SKIP_RETURN_CODE 77)
-add_test(NAME xxsymbols_integration_dwarf_companion COMMAND xxsymbols_query_integration dwarf_companion "${_review_dir}")
-set_tests_properties(xxsymbols_integration_dwarf_companion PROPERTIES SKIP_RETURN_CODE 77)
-if(TARGET xxsymbols_session_fixture)
-    add_dependencies(xxsymbols_query_integration xxsymbols_session_fixture)
-    add_test(NAME xxsymbols_integration_real_elf COMMAND xxsymbols_query_integration real_elf "${_session_fixture}")
-else()
-    add_test(NAME xxsymbols_integration_real_elf COMMAND xxsymbols_query_integration real_elf)
-endif()
-set_tests_properties(xxsymbols_integration_real_elf PROPERTIES SKIP_RETURN_CODE 77)
-foreach(_case H1 H2_names H2_debuglink M1 M2 M3 M4 M5 M6 M7 M8 M9
-        M10_plain M10_pdb M11_debuglink M11_cancel I2 I6_pdb I6_dwarf I9)
-    add_test(NAME xxsymbols_s_review_${_case} COMMAND xxsymbols_query_s_review "${_case}" "${_review_dir}")
-    set_tests_properties(xxsymbols_s_review_${_case} PROPERTIES SKIP_RETURN_CODE 77)
-endforeach()
-if(WIN32 AND Python3_Interpreter_FOUND)
-    add_custom_command(TARGET xxsymbols_query_s_review POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_query_s_review>
-            $<TARGET_FILE_DIR:xxsymbols_query_s_review> COMMAND_EXPAND_LISTS)
+if(XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF AND XXSYMBOLS_WITH_SYMTAB AND XXSYMBOLS_WITH_UNWIND)
+    xxsymbols_warnings(xxsymbols_query_s_review)
+    foreach(_case companion companion_search companion_policy)
+        add_test(NAME xxsymbols_integration_${_case} COMMAND xxsymbols_query_integration ${_case} "${_review_dir}/frame-x86.exe")
+        set_tests_properties(xxsymbols_integration_${_case} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+    add_test(NAME xxsymbols_integration_real_dispatch COMMAND xxsymbols_query_integration real_dispatch "${_review_dir}")
+    set_tests_properties(xxsymbols_integration_real_dispatch PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME xxsymbols_integration_dwarf_companion COMMAND xxsymbols_query_integration dwarf_companion "${_review_dir}")
+    set_tests_properties(xxsymbols_integration_dwarf_companion PROPERTIES SKIP_RETURN_CODE 77)
+    if(TARGET xxsymbols_session_fixture)
+        add_dependencies(xxsymbols_query_integration xxsymbols_session_fixture)
+        add_test(NAME xxsymbols_integration_real_elf COMMAND xxsymbols_query_integration real_elf "${_session_fixture}")
+    else()
+        add_test(NAME xxsymbols_integration_real_elf COMMAND xxsymbols_query_integration real_elf)
+    endif()
+    set_tests_properties(xxsymbols_integration_real_elf PROPERTIES SKIP_RETURN_CODE 77)
+    foreach(_case H1 H2_names H2_debuglink M1 M2 M3 M4 M5 M6 M7 M8 M9
+            M10_plain M10_pdb M11_debuglink M11_cancel I2 I6_pdb I6_dwarf I9)
+        add_test(NAME xxsymbols_s_review_${_case} COMMAND xxsymbols_query_s_review "${_case}" "${_review_dir}")
+        set_tests_properties(xxsymbols_s_review_${_case} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+    if(WIN32 AND Python3_Interpreter_FOUND)
+        add_custom_command(TARGET xxsymbols_query_s_review POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_query_s_review>
+                $<TARGET_FILE_DIR:xxsymbols_query_s_review> COMMAND_EXPAND_LISTS)
+    endif()
 endif()
 
 # Shared input snapshots and deterministic allocation-failure coverage.
@@ -372,7 +418,8 @@ target_link_libraries(xxsymbols_input_failures PRIVATE ${_test_library})
 xxsymbols_warnings(xxsymbols_input_failures)
 add_test(NAME xxsymbols_input_failures COMMAND xxsymbols_input_failures
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/lane_n/portable-debug.pdb")
-if(TARGET xxsymbols_extension_fixture_a AND TARGET xxsymbols_extension_mingw AND TARGET xxsymbols_defect_fixtures)
+if(TARGET xxsymbols_extension_fixture_a AND TARGET xxsymbols_extension_mingw AND TARGET xxsymbols_defect_fixtures
+        AND XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF AND XXSYMBOLS_WITH_SYMTAB AND XXSYMBOLS_WITH_UNWIND AND XXSYMBOLS_WITH_PORTABLE_PDB)
     set(_input_managed "${CMAKE_CURRENT_BINARY_DIR}/input-managed")
     add_custom_command(OUTPUT "${_input_managed}/portable-debug.dll"
         COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/input_fixture.py"
@@ -419,7 +466,8 @@ if(WIN32 AND TARGET xxsymbols_input_sharing)
 endif()
 
 # ARM64 PAC and negotiated unwind metadata, with offline compiler evidence.
-if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND MSVC_C_ARCHITECTURE_ID STREQUAL "x64" AND Python3_Interpreter_FOUND)
+if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND MSVC_C_ARCHITECTURE_ID STREQUAL "x64" AND Python3_Interpreter_FOUND
+        AND XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF AND XXSYMBOLS_WITH_SYMTAB AND XXSYMBOLS_WITH_UNWIND)
     if(NOT "${XXSYMBOLS_UNWIND_LLVM_DIR}" STREQUAL "NOTFOUND")
         find_path(XXSYMBOLS_UNWIND_LLVM_DIR NAMES clang.exe
             HINTS ${XXSYMBOLS_TEST_LLVM_HINTS} DOC "LLVM tools directory for compiled unwind fixtures")
@@ -472,7 +520,7 @@ endif()
 # optimized fixture runs inside the test, built by MSVC (/O2 /Zi, compared
 # with DbgHelp) and by MinGW gcc (-O2 -g, DWARF 4 and 5, compared with
 # binutils addr2line / objdump when Python is available).
-if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF)
     add_library(xxsymbols_inline_fixture SHARED tests/query/inline_fixture.c)
     target_compile_options(xxsymbols_inline_fixture PRIVATE /O2 /Ob2 /Zi /GS-)
     target_link_options(xxsymbols_inline_fixture PRIVATE /DEBUG /INCREMENTAL:NO /OPT:REF /BASE:0x180000000)
@@ -494,7 +542,9 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
                 DEPENDS tests/query/inline_fixture.c VERBATIM)
             add_custom_target(xxsymbols_inline_mingw_dw${_inline_dwarf} DEPENDS "${_inline_mingw}")
             add_dependencies(xxsymbols_inline_frames xxsymbols_inline_mingw_dw${_inline_dwarf})
-            add_test(NAME xxsymbols_inline_frames_dw${_inline_dwarf} COMMAND xxsymbols_inline_frames live "${_inline_mingw}")
+            if(XXSYMBOLS_WITH_UNWIND) # frame-base locations of the MinGW build go through the CFA
+                add_test(NAME xxsymbols_inline_frames_dw${_inline_dwarf} COMMAND xxsymbols_inline_frames live "${_inline_mingw}")
+            endif()
             if(Python3_Interpreter_FOUND AND EXISTS "${_inline_binutils}/addr2line.exe" AND EXISTS "${_inline_binutils}/objdump.exe")
                 add_test(NAME xxsymbols_inline_binutils_dw${_inline_dwarf} COMMAND "${Python3_EXECUTABLE}" -I -B
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/inline_oracle.py" $<TARGET_FILE:xxsymbols_inline_frames>
@@ -520,27 +570,31 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 
 # Query completion ABI and section-address regression tests.
-foreach(_variant static shared)
-    if(_variant STREQUAL "static")
-        set(_completion_library ${_test_library})
-    elseif(TARGET xxsymbols_shared)
-        set(_completion_library xxsymbols_shared)
-    else()
-        continue()
-    endif()
-    add_executable(xxsymbols_completion_${_variant} tests/query/test_completion.c)
-    target_link_libraries(xxsymbols_completion_${_variant} PRIVATE ${_completion_library})
-    xxsymbols_warnings(xxsymbols_completion_${_variant})
-    add_test(NAME xxsymbols_completion_${_variant} COMMAND xxsymbols_completion_${_variant})
-    add_test(NAME xxsymbols_completion_managed_${_variant} COMMAND xxsymbols_completion_${_variant} managed
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/lane_n/portable-debug.pdb")
-    if(WIN32)
-        add_custom_command(TARGET xxsymbols_completion_${_variant} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_completion_${_variant}>
-            $<TARGET_FILE_DIR:xxsymbols_completion_${_variant}> COMMAND_EXPAND_LISTS)
-    endif()
-endforeach()
-if(XXSYMBOLS_TEST_CLANG AND MSVC)
+if(XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF AND XXSYMBOLS_WITH_SYMTAB AND XXSYMBOLS_WITH_UNWIND)
+    foreach(_variant static shared)
+        if(_variant STREQUAL "static")
+            set(_completion_library ${_test_library})
+        elseif(TARGET xxsymbols_shared)
+            set(_completion_library xxsymbols_shared)
+        else()
+            continue()
+        endif()
+        add_executable(xxsymbols_completion_${_variant} tests/query/test_completion.c)
+        target_link_libraries(xxsymbols_completion_${_variant} PRIVATE ${_completion_library})
+        xxsymbols_warnings(xxsymbols_completion_${_variant})
+        add_test(NAME xxsymbols_completion_${_variant} COMMAND xxsymbols_completion_${_variant})
+        if(XXSYMBOLS_WITH_PORTABLE_PDB)
+            add_test(NAME xxsymbols_completion_managed_${_variant} COMMAND xxsymbols_completion_${_variant} managed
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/lane_n/portable-debug.pdb")
+        endif()
+        if(WIN32)
+            add_custom_command(TARGET xxsymbols_completion_${_variant} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_completion_${_variant}>
+                $<TARGET_FILE_DIR:xxsymbols_completion_${_variant}> COMMAND_EXPAND_LISTS)
+        endif()
+    endforeach()
+endif()
+if(XXSYMBOLS_TEST_CLANG AND MSVC AND XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF AND XXSYMBOLS_WITH_SYMTAB AND XXSYMBOLS_WITH_UNWIND)
     set(_completion_obj "${CMAKE_CURRENT_BINARY_DIR}/completion.elf.o")
     set(_completion_coff "${CMAKE_CURRENT_BINARY_DIR}/completion.obj")
     add_custom_command(OUTPUT "${_completion_obj}" "${_completion_coff}"
@@ -556,19 +610,21 @@ if(XXSYMBOLS_TEST_CLANG AND MSVC)
     add_test(NAME xxsymbols_completion_coff COMMAND xxsymbols_completion_static object "${_completion_coff}")
     add_test(NAME xxsymbols_completion_macho COMMAND xxsymbols_completion_static object
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/zdebug/macho__x86_64-apple-macos11__dw5__O0.o")
-else()
+elseif(XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF AND XXSYMBOLS_WITH_SYMTAB AND XXSYMBOLS_WITH_UNWIND)
     xxsymbols_skip_tests("XXSYMBOLS_TEST_CLANG (or MSVC) missing" xxsymbols_completion_elf xxsymbols_completion_coff
         xxsymbols_completion_macho xxsymbols_completion_cancel)
 endif()
 
 # Fix-round fault injection and lazy cancellation regression cases.
-add_executable(xxsymbols_completion_fix tests/query/test_completion_fix.c)
-target_link_libraries(xxsymbols_completion_fix PRIVATE ${_test_library})
-xxsymbols_warnings(xxsymbols_completion_fix)
-add_test(NAME xxsymbols_completion_fix COMMAND xxsymbols_completion_fix)
-if(TARGET xxsymbols_completion_fixtures)
-    # Without the clang object the argument would vanish and the default suite would run instead.
-    add_test(NAME xxsymbols_completion_cancel COMMAND xxsymbols_completion_static cancel "${_completion_obj}")
+if(XXSYMBOLS_WITH_DWARF AND XXSYMBOLS_WITH_SYMTAB)
+    add_executable(xxsymbols_completion_fix tests/query/test_completion_fix.c)
+    target_link_libraries(xxsymbols_completion_fix PRIVATE ${_test_library})
+    xxsymbols_warnings(xxsymbols_completion_fix)
+    add_test(NAME xxsymbols_completion_fix COMMAND xxsymbols_completion_fix)
+    if(TARGET xxsymbols_completion_fixtures)
+        # Without the clang object the argument would vanish and the default suite would run instead.
+        add_test(NAME xxsymbols_completion_cancel COMMAND xxsymbols_completion_static cancel "${_completion_obj}")
+    endif()
 endif()
 
 # The real PDB reader and the provider raw pass must agree past their bounded
@@ -581,29 +637,33 @@ if(Python3_Interpreter_FOUND)
         DEPENDS tests/query/inline_depth_fixture.py
             "${CMAKE_CURRENT_SOURCE_DIR}/../../CPDBRipper/tests/data/dbg_x64.pdb" VERBATIM)
     add_custom_target(xxsymbols_inline_depth_fixture DEPENDS "${_inline_depth_fixture}")
-    add_executable(xxsymbols_inline_depth tests/query/test_inline_depth.c)
-    target_include_directories(xxsymbols_inline_depth PRIVATE src/pdb)
-    target_link_libraries(xxsymbols_inline_depth PRIVATE ${_test_library})
-    xxsymbols_warnings(xxsymbols_inline_depth)
-    add_dependencies(xxsymbols_inline_depth xxsymbols_inline_depth_fixture)
-    add_test(NAME xxsymbols_inline_depth COMMAND xxsymbols_inline_depth "${_inline_depth_fixture}")
-    if(WIN32)
-        add_custom_command(TARGET xxsymbols_inline_depth POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_inline_depth>
-                $<TARGET_FILE_DIR:xxsymbols_inline_depth> COMMAND_EXPAND_LISTS)
+    if(XXSYMBOLS_WITH_PDB)
+        add_executable(xxsymbols_inline_depth tests/query/test_inline_depth.c)
+        target_include_directories(xxsymbols_inline_depth PRIVATE src/pdb)
+        target_link_libraries(xxsymbols_inline_depth PRIVATE ${_test_library})
+        xxsymbols_warnings(xxsymbols_inline_depth)
+        add_dependencies(xxsymbols_inline_depth xxsymbols_inline_depth_fixture)
+        add_test(NAME xxsymbols_inline_depth COMMAND xxsymbols_inline_depth "${_inline_depth_fixture}")
+        if(WIN32)
+            add_custom_command(TARGET xxsymbols_inline_depth POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_inline_depth>
+                    $<TARGET_FILE_DIR:xxsymbols_inline_depth> COMMAND_EXPAND_LISTS)
+        endif()
     endif()
 endif()
 
-add_executable(xxsymbols_api_review tests/query/test_api_review.c)
-target_link_libraries(xxsymbols_api_review PRIVATE ${_test_library})
-xxsymbols_warnings(xxsymbols_api_review)
-add_test(NAME xxsymbols_api_review COMMAND xxsymbols_api_review)
+if(XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF AND XXSYMBOLS_WITH_SYMTAB AND XXSYMBOLS_WITH_UNWIND)
+    add_executable(xxsymbols_api_review tests/query/test_api_review.c)
+    target_link_libraries(xxsymbols_api_review PRIVATE ${_test_library})
+    xxsymbols_warnings(xxsymbols_api_review)
+    add_test(NAME xxsymbols_api_review COMMAND xxsymbols_api_review)
+endif()
 
 add_executable(xxsymbols_api_entry_errors tests/query/test_api_entry_errors.c)
 target_link_libraries(xxsymbols_api_entry_errors PRIVATE ${_test_library})
 xxsymbols_warnings(xxsymbols_api_entry_errors)
 add_test(NAME xxsymbols_api_entry_errors COMMAND xxsymbols_api_entry_errors)
-if(Python3_Interpreter_FOUND)
+if(Python3_Interpreter_FOUND AND TARGET xxsymbols_api_review)
     add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/shared-loclist.elf"
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/shared_loclist_fixture.py"
             "${CMAKE_CURRENT_BINARY_DIR}"
@@ -631,13 +691,17 @@ if(Python3_Interpreter_FOUND)
         DEPENDS tests/query/inline_instances_fixture.py VERBATIM)
     add_custom_target(xxsymbols_inline_instances_fixture DEPENDS "${_instances_elf}")
     add_dependencies(xxsymbols_inline_instances xxsymbols_inline_instances_fixture)
-    add_test(NAME xxsymbols_inline_instances_fixture COMMAND xxsymbols_inline_instances fixture dwarf "${_instances_elf}")
+    if(XXSYMBOLS_WITH_DWARF)
+        add_test(NAME xxsymbols_inline_instances_fixture COMMAND xxsymbols_inline_instances fixture dwarf "${_instances_elf}")
+    endif()
 endif()
 if(TARGET xxsymbols_inline_fixture)
     add_dependencies(xxsymbols_inline_instances xxsymbols_inline_fixture xxsymbols_inline_depth_fixture)
-    add_test(NAME xxsymbols_inline_instances_pdb COMMAND xxsymbols_inline_instances probe pdb "$<TARGET_PDB_FILE:xxsymbols_inline_fixture>")
-    add_test(NAME xxsymbols_inline_instances_deep COMMAND xxsymbols_inline_instances probe pdb "${_inline_depth_fixture}" 303)
-    if(TARGET xxsymbols_inline_mingw_dw4)
+    if(XXSYMBOLS_WITH_PDB)
+        add_test(NAME xxsymbols_inline_instances_pdb COMMAND xxsymbols_inline_instances probe pdb "$<TARGET_PDB_FILE:xxsymbols_inline_fixture>")
+        add_test(NAME xxsymbols_inline_instances_deep COMMAND xxsymbols_inline_instances probe pdb "${_inline_depth_fixture}" 303)
+    endif()
+    if(TARGET xxsymbols_inline_mingw_dw4 AND XXSYMBOLS_WITH_DWARF)
         add_dependencies(xxsymbols_inline_instances xxsymbols_inline_mingw_dw4 xxsymbols_inline_mingw_dw5 xxsymbols_inline_mingw_split)
         foreach(_dw 4 5)
             add_test(NAME xxsymbols_inline_instances_dw${_dw} COMMAND xxsymbols_inline_instances probe dwarf "${CMAKE_CURRENT_BINARY_DIR}/inline-dw${_dw}.dll")
@@ -647,8 +711,12 @@ if(TARGET xxsymbols_inline_fixture)
 endif()
 if(XXSYMBOLS_OOM_TESTS)
     target_compile_definitions(xxsymbols_inline_instances PRIVATE INLINE_OOM)
-    add_test(NAME xxsymbols_inline_instances_oom_dwarf COMMAND xxsymbols_inline_instances oom dwarf "${_instances_elf}")
-    add_test(NAME xxsymbols_inline_instances_oom_pdb COMMAND xxsymbols_inline_instances oom pdb "$<TARGET_PDB_FILE:xxsymbols_inline_fixture>")
+    if(XXSYMBOLS_WITH_DWARF)
+        add_test(NAME xxsymbols_inline_instances_oom_dwarf COMMAND xxsymbols_inline_instances oom dwarf "${_instances_elf}")
+    endif()
+    if(XXSYMBOLS_WITH_PDB AND TARGET xxsymbols_inline_fixture)
+        add_test(NAME xxsymbols_inline_instances_oom_pdb COMMAND xxsymbols_inline_instances oom pdb "$<TARGET_PDB_FILE:xxsymbols_inline_fixture>")
+    endif()
 endif()
 
 
@@ -662,7 +730,7 @@ if(NOT (XXSYMBOLS_TEST_CLANG AND XXSYMBOLS_TEST_LLD AND XXSYMBOLS_TEST_LLVM_DWP)
     endif()
     xxsymbols_skip_tests("XXSYMBOLS_TEST_CLANG, XXSYMBOLS_TEST_LLD or XXSYMBOLS_TEST_LLVM_DWP missing" ${_dwp_skipped})
 endif()
-if(XXSYMBOLS_TEST_CLANG AND XXSYMBOLS_TEST_LLD AND XXSYMBOLS_TEST_LLVM_DWP)
+if(XXSYMBOLS_TEST_CLANG AND XXSYMBOLS_TEST_LLD AND XXSYMBOLS_TEST_LLVM_DWP AND XXSYMBOLS_WITH_DWARF)
     set(_instances_dwp_dir "${CMAKE_CURRENT_BINARY_DIR}/instances-dwp")
     file(MAKE_DIRECTORY "${_instances_dwp_dir}")
     add_custom_command(OUTPUT "${_instances_dwp_dir}/fixture.so" "${_instances_dwp_dir}/fixture.so.dwp"
@@ -677,14 +745,16 @@ if(XXSYMBOLS_TEST_CLANG AND XXSYMBOLS_TEST_LLD AND XXSYMBOLS_TEST_LLVM_DWP)
     add_test(NAME xxsymbols_inline_instances_dwp COMMAND xxsymbols_inline_instances probe dwarf "${_instances_dwp_dir}/fixture.so")
 endif()
 
-add_test(NAME xxsymbols_inline_instances_portable COMMAND xxsymbols_inline_instances portable portable
-    "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/lane_n/portable-debug.pdb")
-if(TARGET xxsymbols_inline_mingw_dw4)
+if(XXSYMBOLS_WITH_PORTABLE_PDB)
+    add_test(NAME xxsymbols_inline_instances_portable COMMAND xxsymbols_inline_instances portable portable
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/lane_n/portable-debug.pdb")
+endif()
+if(TARGET xxsymbols_inline_mingw_dw4 AND XXSYMBOLS_WITH_SYMTAB)
     add_test(NAME xxsymbols_inline_instances_symtab COMMAND xxsymbols_inline_instances symtab symtab
         "${CMAKE_CURRENT_BINARY_DIR}/inline-dw4.dll")
 endif()
 
-if(Python3_Interpreter_FOUND AND TARGET xxsymbols_inline_fixture AND
+if(Python3_Interpreter_FOUND AND TARGET xxsymbols_inline_fixture AND XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF AND
    EXISTS "F:/ownCloud_build/CDWARFRipper/corpus/bin/clang_elf_cpp__x86_64-linux-gnu__dw4__O2.so")
     set(_instances_pdbutil "")
     if(XXSYMBOLS_TEST_LLVM_PDBUTIL)
@@ -711,21 +781,23 @@ if(Python3_Interpreter_FOUND AND TARGET xxsymbols_inline_instances_dwp_fixture)
     endif()
 endif()
 
-add_executable(xxsymbols_dwarf_shared tests/query/test_dwarf_shared.c)
-target_link_libraries(xxsymbols_dwarf_shared PRIVATE ${_test_library})
-xxsymbols_warnings(xxsymbols_dwarf_shared)
-add_test(NAME xxsymbols_dwarf_shared COMMAND xxsymbols_dwarf_shared)
+if(XXSYMBOLS_WITH_DWARF)
+    add_executable(xxsymbols_dwarf_shared tests/query/test_dwarf_shared.c)
+    target_link_libraries(xxsymbols_dwarf_shared PRIVATE ${_test_library})
+    xxsymbols_warnings(xxsymbols_dwarf_shared)
+    add_test(NAME xxsymbols_dwarf_shared COMMAND xxsymbols_dwarf_shared)
+endif()
 
 # MIPS register/provider/unwind model checks use externally decoded CFI rows.
 xxsymbols_find_test_tool(XXSYMBOLS_MIPS_OBJDUMP NAMES llvm-objdump HINTS ${XXSYMBOLS_TEST_LLVM_HINTS})
-if(NOT (Python3_Interpreter_FOUND AND XXSYMBOLS_MIPS_OBJDUMP))
+if(NOT (Python3_Interpreter_FOUND AND XXSYMBOLS_MIPS_OBJDUMP) AND XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF AND XXSYMBOLS_WITH_SYMTAB AND XXSYMBOLS_WITH_UNWIND)
     set(_mips_skipped xxsymbols_mips_model_static xxsymbols_mips_compiler xxsymbols_mips_compiled_static)
     if(TARGET xxsymbols_shared)
         list(APPEND _mips_skipped xxsymbols_mips_model_shared xxsymbols_mips_compiled_shared)
     endif()
     xxsymbols_skip_tests("XXSYMBOLS_MIPS_OBJDUMP (llvm-objdump) or Python missing" ${_mips_skipped})
 endif()
-if(Python3_Interpreter_FOUND AND XXSYMBOLS_MIPS_OBJDUMP)
+if(Python3_Interpreter_FOUND AND XXSYMBOLS_MIPS_OBJDUMP AND XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF AND XXSYMBOLS_WITH_SYMTAB AND XXSYMBOLS_WITH_UNWIND)
     set(_mips_dir "${CMAKE_CURRENT_BINARY_DIR}/mips-fixtures")
     add_custom_command(OUTPUT "${_mips_dir}/generated.stamp"
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/mips_fixtures.py" "${_mips_dir}"
@@ -818,7 +890,7 @@ if(Python3_Interpreter_FOUND AND XXSYMBOLS_MIPS_OBJDUMP)
 endif()
 
 # Decoder status and compressed-section allocation-failure coverage.
-if(Python3_Interpreter_FOUND)
+if(Python3_Interpreter_FOUND AND XXSYMBOLS_WITH_DWARF)
     set(_zstat_dir "${CMAKE_CURRENT_BINARY_DIR}/zstat-fixtures")
     add_custom_command(OUTPUT "${_zstat_dir}/gnu32le.elf"
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/zstat_fixtures.py" "${_zstat_dir}"
@@ -842,12 +914,12 @@ endif()
 # benchmark tool (tools/bench_open.c, driven by bench_open.py) and the list of tests skipped for missing tools.
 set(XXSYMBOLS_LANE_N_SAMPLES_DIR "F:/ownCloud_build/CPDBRipper/samples" CACHE PATH
     "Folder with the corpus Portable PDBs of the lane-N oracle (absent: those two inputs are skipped)")
-if(Python3_Interpreter_FOUND)
+if(Python3_Interpreter_FOUND AND TARGET xxsymbols_query_lane_n)
     add_test(NAME xxsymbols_lane_n_oracle COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/lane_n/run_oracle.py" --exe $<TARGET_FILE:xxsymbols_query_lane_n>
         --source "${CMAKE_CURRENT_SOURCE_DIR}" --work "${CMAKE_CURRENT_BINARY_DIR}/lane-n-oracle"
         --samples-dir "${XXSYMBOLS_LANE_N_SAMPLES_DIR}")
-else()
+elseif(NOT Python3_Interpreter_FOUND)
     xxsymbols_skip_tests("Python 3 not found" xxsymbols_lane_n_oracle)
 endif()
 add_executable(xxsymbols_bench_open tools/bench_open.c)
@@ -861,15 +933,17 @@ endif()
 
 # Round 4 DWARF lane: big-endian Mach-O __zdebug_*, compressed .dwp packages,
 # provider diagnostics, loose .dwo files with type units, probe cache.
-add_executable(xxsymbols_dwarf_r4 tests/query/dwarf_r4/test_dwarf_r4.c)
-target_link_libraries(xxsymbols_dwarf_r4 PRIVATE ${_test_library})
-xxsymbols_warnings(xxsymbols_dwarf_r4)
-if(WIN32)
-    add_custom_command(TARGET xxsymbols_dwarf_r4 POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_dwarf_r4>
-            $<TARGET_FILE_DIR:xxsymbols_dwarf_r4> COMMAND_EXPAND_LISTS)
+if(XXSYMBOLS_WITH_DWARF)
+    add_executable(xxsymbols_dwarf_r4 tests/query/dwarf_r4/test_dwarf_r4.c)
+    target_link_libraries(xxsymbols_dwarf_r4 PRIVATE ${_test_library})
+    xxsymbols_warnings(xxsymbols_dwarf_r4)
+    if(WIN32)
+        add_custom_command(TARGET xxsymbols_dwarf_r4 POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_dwarf_r4>
+                $<TARGET_FILE_DIR:xxsymbols_dwarf_r4> COMMAND_EXPAND_LISTS)
+    endif()
 endif()
-if(Python3_Interpreter_FOUND)
+if(Python3_Interpreter_FOUND AND XXSYMBOLS_WITH_DWARF)
     set(_r4_src "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/dwarf_r4")
     set(_r4_be_dir "${CMAKE_CURRENT_BINARY_DIR}/dwarf-r4-be")
     add_custom_command(OUTPUT "${_r4_be_dir}/be_macho.stamp"
@@ -901,7 +975,8 @@ endif()
 
 # Round-4 MIPS: calling conventions + register sets, o32 FR=1 (-mfp64) FPR
 # recovery and MIPS16e/microMIPS ISA bits, on Zig-clang compiled fixtures.
-if(Python3_Interpreter_FOUND AND XXSYMBOLS_MIPS_OBJDUMP AND XXSYMBOLS_MIPS_LLD AND _mips_registered_targets MATCHES "mips[ 	]+-")
+if(Python3_Interpreter_FOUND AND XXSYMBOLS_MIPS_OBJDUMP AND XXSYMBOLS_MIPS_LLD AND _mips_registered_targets MATCHES "mips[ 	]+-" AND
+        XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF AND XXSYMBOLS_WITH_SYMTAB AND XXSYMBOLS_WITH_UNWIND)
     set(_mips2_dir "${CMAKE_CURRENT_BINARY_DIR}/mips2-fixtures")
     add_custom_command(OUTPUT "${_mips2_dir}/compiled.json"
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/mips2_compile.py"
@@ -939,7 +1014,7 @@ if(Python3_Interpreter_FOUND AND XXSYMBOLS_MIPS_OBJDUMP AND XXSYMBOLS_MIPS_LLD A
                     $<TARGET_FILE_DIR:xxsymbols_mips2_${_variant}> COMMAND_EXPAND_LISTS)
         endif()
     endforeach()
-else()
+elseif(XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF AND XXSYMBOLS_WITH_SYMTAB AND XXSYMBOLS_WITH_UNWIND)
     xxsymbols_skip_tests("MIPS-capable clang/zig, ld.lld, llvm-objdump or Python missing"
         xxsymbols_mips2_compiler xxsymbols_mips2_static xxsymbols_mips2_shared)
 endif()
@@ -950,7 +1025,7 @@ message(STATUS "xxsymbols: ${_xxsym_skipped_count} tests skipped for missing too
 
 # Round 5 split-DWARF type units: compiled fixtures, independent oracle,
 # module/ctype consumers and allocation-failure sweeps of loose/package opens.
-if(Python3_Interpreter_FOUND AND XXSYMBOLS_TEST_CLANG)
+if(Python3_Interpreter_FOUND AND XXSYMBOLS_TEST_CLANG AND XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF)
     add_executable(xxsymbols_dwarf_tu tests/query/dwarf_tu/test_tu.c)
     target_link_libraries(xxsymbols_dwarf_tu PRIVATE ${_test_library})
     xxsymbols_warnings(xxsymbols_dwarf_tu)
@@ -970,7 +1045,7 @@ if(Python3_Interpreter_FOUND AND XXSYMBOLS_TEST_CLANG)
 endif()
 
 # Round 6: indexed global addresses, independent ELF data oracle, API parity.
-if(Python3_Interpreter_FOUND AND XXSYMBOLS_TEST_CLANG)
+if(Python3_Interpreter_FOUND AND XXSYMBOLS_TEST_CLANG AND XXSYMBOLS_WITH_DWARF)
     add_executable(xxsymbols_dwarf_addrx tests/query/dwarf_addrx/test_addrx.c)
     target_link_libraries(xxsymbols_dwarf_addrx PRIVATE ${_test_library})
     xxsymbols_warnings(xxsymbols_dwarf_addrx)
@@ -1019,3 +1094,28 @@ if(XXSYMBOLS_WITH_PYTHON)
         endforeach()
     endif()
 endif()
+
+# The minimal Python-only consumer (tests/minimal-pyc-consumer): its own build of a PYTHON-only xxsymbols over a
+# reduced xxfclib (CXPythonDecompiler's bytecode profile, and the reader-less core profile). Each takes minutes,
+# so the tests are opt-in.
+option(XXSYMBOLS_TEST_MINIMAL_CONSUMER "Build and run tests/minimal-pyc-consumer (PYTHON-only xxsymbols over a reduced xxfclib)" OFF)
+if(XXSYMBOLS_TEST_MINIMAL_CONSUMER)
+    foreach(_profile bytecode core)
+        add_test(NAME xxsymbols_minimal_pyc_consumer_${_profile} COMMAND "${CMAKE_COMMAND}"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/minimal-pyc-consumer"
+            "-DBINARY=${CMAKE_CURRENT_BINARY_DIR}/minimal-pyc-consumer-${_profile}" "-DGENERATOR=${CMAKE_GENERATOR}"
+            "-DMAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}" "-DC_COMPILER=${CMAKE_C_COMPILER}" -DCONFIG=$<CONFIG> -DPROFILE=${_profile}
+            "-DCDISASM_DIR=${XXFC_CDISASM_DIR}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/minimal-pyc-consumer/run.cmake")
+        set_tests_properties(xxsymbols_minimal_pyc_consumer_${_profile} PROPERTIES TIMEOUT 3600 RUN_SERIAL TRUE LABELS consumer)
+    endforeach()
+endif()
+
+# White-box tests compile library sources (src/query/..., src/adapters/...) into themselves: give every test
+# executable of this directory the library's backend definitions so those copies match the compiled backends.
+get_property(_xxsymbols_test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(_xxsymbols_test_target IN LISTS _xxsymbols_test_targets)
+    get_target_property(_xxsymbols_test_type ${_xxsymbols_test_target} TYPE)
+    if(_xxsymbols_test_type STREQUAL "EXECUTABLE")
+        target_compile_definitions(${_xxsymbols_test_target} PRIVATE ${_backend_defs})
+    endif()
+endforeach()

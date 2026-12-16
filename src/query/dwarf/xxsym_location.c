@@ -6,6 +6,20 @@
 #include "../xxsym_sized.h"
 #include <string.h>
 
+/* The evaluator is core (every provider's locations): read target integers
+ * here instead of through xxfclib's ELF query reader (xx_query_read_uint,
+ * same semantics), which builds without native providers do not link. */
+static uint64_t ev_read_uint(const uint8_t *p, unsigned n, bool be)
+{
+    uint64_t v = 0;
+    unsigned j;
+    for (j = 0; j < n; j++)
+    {
+        v = (v << 8) | p[be ? j : n - j - 1];
+    }
+    return v;
+}
+
 typedef struct ev_state
 {
     const xxsym_eval_context *c;
@@ -212,7 +226,7 @@ static xxsym_status ev_cfa(ev_state *s, uint64_t *value)
         if (result.kind == XXSYM_EVAL_ADDRESS)
             base = result.address;
         else if (result.byte_count && result.byte_count <= 8)
-            base = xx_query_read_uint(result.bytes, (unsigned)result.byte_count, s->c->big_endian);
+            base = ev_read_uint(result.bytes, (unsigned)result.byte_count, s->c->big_endian);
         else
         {
             xx_mem_free(result.bytes);
@@ -243,7 +257,7 @@ static xxsym_status ev_base(ev_state *s, const xxsym_loc_list *list, uint64_t *v
         if (result.kind == XXSYM_EVAL_ADDRESS)
             *value = result.address;
         else if (result.byte_count && result.byte_count <= 8)
-            *value = xx_query_read_uint(result.bytes, (unsigned)result.byte_count, s->c->big_endian);
+            *value = ev_read_uint(result.bytes, (unsigned)result.byte_count, s->c->big_endian);
         else
             status = XXSYM_E_UNAVAILABLE;
     }
@@ -806,7 +820,7 @@ static xxsym_status ev_result_value(const ev_state *s, const xxsym_eval_result *
     {
         return XXSYM_E_UNSUPPORTED;
     }
-    *value = xx_query_read_uint(r->bytes, (unsigned)r->byte_count, s->c->big_endian);
+    *value = ev_read_uint(r->bytes, (unsigned)r->byte_count, s->c->big_endian);
     return XXSYM_OK;
 }
 
@@ -997,7 +1011,7 @@ static xxsym_status ev_entry(ev_state *s, const xxsym_location *loc, const void 
             st = c->read_entry_register(c->entry_user, reg, bytes, count);
             if (st == XXSYM_OK)
             {
-                *value = xx_query_read_uint(bytes, (unsigned)count, c->big_endian);
+                *value = ev_read_uint(bytes, (unsigned)count, c->big_endian);
                 return XXSYM_OK;
             }
             if (st != XXSYM_E_UNAVAILABLE && st != XXSYM_E_NOT_FOUND)
@@ -1099,7 +1113,7 @@ static xxsym_status ev_ops(ev_state *s, ev_frame *f, const xxsym_location *loc, 
             }
             if (!st)
             {
-                a = xx_query_read_uint(r.bytes, (unsigned)r.byte_count, s->c->big_endian);
+                a = ev_read_uint(r.bytes, (unsigned)r.byte_count, s->c->big_endian);
             }
             xx_mem_free(r.bytes);
             if (st)
@@ -1123,7 +1137,7 @@ static xxsym_status ev_ops(ev_state *s, ev_frame *f, const xxsym_location *loc, 
                 {
                     goto bad;
                 }
-                a = xx_query_read_uint(p + at, w, loc->big_endian);
+                a = ev_read_uint(p + at, w, loc->big_endian);
                 at += w;
                 if (a < s->info.preferred_base || a - s->info.preferred_base > UINT64_MAX - s->c->load_base)
                 {
@@ -1149,7 +1163,7 @@ static xxsym_status ev_ops(ev_state *s, ev_frame *f, const xxsym_location *loc, 
                 {
                     goto bad;
                 }
-                v = xx_query_read_uint(p + at, w, loc->big_endian);
+                v = ev_read_uint(p + at, w, loc->big_endian);
                 at += w;
                 if ((op & 1) && w < 8 && (v & (UINT64_C(1) << (w * 8 - 1))))
                 {
@@ -1367,7 +1381,7 @@ static xxsym_status ev_ops(ev_state *s, ev_frame *f, const xxsym_location *loc, 
                 {
                     goto bad;
                 }
-                a = xx_query_read_uint(p + at, 2, loc->big_endian);
+                a = ev_read_uint(p + at, 2, loc->big_endian);
                 at += 2;
                 if (op == 0x28)
                 {
@@ -1417,7 +1431,7 @@ static xxsym_status ev_ops(ev_state *s, ev_frame *f, const xxsym_location *loc, 
                 {
                     goto done;
                 }
-                f->stack[f->top - 1] = xx_query_read_uint(bytes, w, s->c->big_endian);
+                f->stack[f->top - 1] = ev_read_uint(bytes, w, s->c->big_endian);
                 f->kinds[f->top - 1] = 0;
                 break;
             }
@@ -1522,7 +1536,7 @@ static xxsym_status ev_ops(ev_state *s, ev_frame *f, const xxsym_location *loc, 
                 {
                     goto bad;
                 }
-                v = xx_query_read_uint(p + at, w, loc->big_endian);
+                v = ev_read_uint(p + at, w, loc->big_endian);
                 at += w;
                 push = true;
                 break;
@@ -1562,7 +1576,7 @@ static xxsym_status ev_ops(ev_state *s, ev_frame *f, const xxsym_location *loc, 
                 }
                 if (!st)
                 {
-                    v = xx_query_read_uint(r.bytes, (unsigned)r.byte_count, s->c->big_endian);
+                    v = ev_read_uint(r.bytes, (unsigned)r.byte_count, s->c->big_endian);
                 }
                 xx_mem_free(r.bytes);
                 if (st)
@@ -1607,7 +1621,7 @@ static xxsym_status ev_ops(ev_state *s, ev_frame *f, const xxsym_location *loc, 
                 {
                     goto done;
                 }
-                f->stack[f->top - 1] = ev_normalize(s, kind, xx_query_read_uint(bytes, w, s->c->big_endian));
+                f->stack[f->top - 1] = ev_normalize(s, kind, ev_read_uint(bytes, w, s->c->big_endian));
                 f->kinds[f->top - 1] = kind;
                 kind = 0;
                 break;
@@ -1698,7 +1712,7 @@ static xxsym_status ev_ops(ev_state *s, ev_frame *f, const xxsym_location *loc, 
                 {
                     goto bad;
                 }
-                a = xx_query_read_uint(p + at, w, loc->big_endian);
+                a = ev_read_uint(p + at, w, loc->big_endian);
                 at += w;
                 if (s->nesting >= EV_MAX_NESTING)
                 {
@@ -2032,7 +2046,7 @@ static xxsym_status ev_eval(ev_state *s, const xxsym_location *l, xxsym_eval_res
         }
         if (!st)
         {
-            base = xx_query_read_uint(reg.bytes, (unsigned)reg.byte_count, s->c->big_endian);
+            base = ev_read_uint(reg.bytes, (unsigned)reg.byte_count, s->c->big_endian);
         }
         xx_mem_free(reg.bytes);
         if (st)

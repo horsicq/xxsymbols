@@ -28,13 +28,25 @@ if(NOT TARGET ${XXSYMBOLS_XXFCLIB_TARGET})
     endfunction()
     xxsymbols_add_xxfc()
 endif()
+# Query backends (docs/BUILD.md "Backends"). Each option compiles one group of sources; OFF removes the
+# group, its public API and its xxfclib readers. None requires another: the code several backends share
+# (native image metadata, ctype header writer, session) is compiled whenever a backend that uses it is ON.
+option(XXSYMBOLS_WITH_PDB "PDB query provider, legacy PDB/CPDBRipper API and PE->PDB lookup" ON)
+option(XXSYMBOLS_WITH_DWARF "DWARF query provider and DWARF export/inspect/ctype API" ON)
+option(XXSYMBOLS_WITH_SYMTAB "Native ELF/Mach-O/COFF/PE symbol-table query provider" ON)
+option(XXSYMBOLS_WITH_PORTABLE_PDB "Portable PDB (.NET) query provider" ON)
+option(XXSYMBOLS_WITH_UNWIND "Unwind provider (DWARF CFI, PE unwind codes, PDB FPO) and frame stepping" ON)
 set(XXSYMBOLS_XXNETLIB_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xxnetlib" CACHE PATH "xxnetlib source")
 set(XXSYMBOLS_XXNETLIB_TARGET "xxnetlib::xxnetlib" CACHE STRING "Existing xxnetlib target")
 set(_net_default OFF)
-if(EXISTS "${XXSYMBOLS_XXNETLIB_SOURCE_DIR}/CMakeLists.txt")
+if(EXISTS "${XXSYMBOLS_XXNETLIB_SOURCE_DIR}/CMakeLists.txt" AND XXSYMBOLS_WITH_PDB)
     set(_net_default ON)
 endif()
 option(XXSYMBOLS_WITH_NET "Enable symbol downloads through xxnetlib" ${_net_default})
+if(XXSYMBOLS_WITH_NET AND NOT XXSYMBOLS_WITH_PDB)
+    message(FATAL_ERROR "XXSYMBOLS_WITH_NET (symbol-server downloads of the PE->PDB lookup) requires XXSYMBOLS_WITH_PDB; "
+        "set -DXXSYMBOLS_WITH_NET=OFF")
+endif()
 if(XXSYMBOLS_WITH_NET AND NOT TARGET ${XXSYMBOLS_XXNETLIB_TARGET})
     function(xxsymbols_add_xxnet)
     set(XXNETLIB_XXFCLIB_TARGET "${XXSYMBOLS_XXFCLIB_TARGET}")
@@ -65,6 +77,11 @@ if(XXSYMBOLS_WITH_PYTHON AND NOT TARGET xxbyte::xxbyte)
     endfunction()
     xxsymbols_add_xxbyte()
 endif()
+if(NOT (XXSYMBOLS_WITH_PDB OR XXSYMBOLS_WITH_DWARF OR XXSYMBOLS_WITH_SYMTAB OR XXSYMBOLS_WITH_PORTABLE_PDB OR
+        XXSYMBOLS_WITH_UNWIND OR XXSYMBOLS_WITH_PYTHON))
+    message(FATAL_ERROR "xxsymbols needs at least one query provider: enable one of XXSYMBOLS_WITH_PDB, "
+        "XXSYMBOLS_WITH_DWARF, XXSYMBOLS_WITH_SYMTAB, XXSYMBOLS_WITH_PORTABLE_PDB, XXSYMBOLS_WITH_UNWIND, XXSYMBOLS_WITH_PYTHON")
+endif()
 # Probe the actual dependency includes, including an injected external target.
 get_target_property(_xxfc_includes ${XXSYMBOLS_XXFCLIB_TARGET} INTERFACE_INCLUDE_DIRECTORIES)
 set(_strict_includes)
@@ -82,24 +99,81 @@ function(xxsymbols_check_strict)
     check_c_source_compiles("#include <xxfclib/formats/executable/microsoft_pdb/xx_microsoft_pdb.h>
 int main(void) { (void)&xx_ms_pdb_set_strict; return 0; }" XXSYMBOLS_HAVE_PDB_STRICT)
 endfunction()
-xxsymbols_check_strict()
+if(XXSYMBOLS_WITH_PDB)
+    xxsymbols_check_strict()
+endif()
 set(_strict ${XXSYMBOLS_HAVE_PDB_STRICT})
-set(_pdb_sources src/pdb/xxsym_pdb.c src/pdb/xxsym_pdb_qt.c src/pdb/xxsym_pdb_elem.c
-    src/pdb/xxsym_pdb_render.c src/pdb/xxsym_pdb_export.c src/pdb/xxsym_pdb_json.c
-    src/pdb/xxsym_pdb_tables.c src/pdb/xxsym_pdb_debug.c src/pdb/xxsym_pdb_compile.c src/pe/xxsym_pe.c)
-set(_sources ${_pdb_sources} src/ctype/xxsym_ctype.c src/ctype/xxsym_ctype_header.c
-    src/dwarf/xxsym_dwarf_ctype.c src/dwarf/xxsym_dwarf_export.c)
-# Each round-2 lane owns a separate folder. CONFIGURE_DEPENDS picks up its
-# additional C files without competing edits to this shared source list.
-file(GLOB_RECURSE _query_sources CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/query/*.c"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/unwind/*.c"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/adapters/*.c")
-list(APPEND _sources ${_query_sources})
+# Sources by backend. Folders whose files all belong to one group are globbed (CONFIGURE_DEPENDS picks up
+# new files of a lane); mixed folders name their shared files.
+set(_src "${CMAKE_CURRENT_SOURCE_DIR}/src")
+# Core, always compiled: dispatcher, accessors, input image, sections, registers, sized/ex API, location
+# evaluation, the native record store every provider fills, adapters, ctype model, target detection, xxsym_free.
+file(GLOB _core_query CONFIGURE_DEPENDS "${_src}/query/*.c")
+list(REMOVE_ITEM _core_query "${_src}/query/xxsym_unwind_absent.c" "${_src}/query/xxsym_dwarf_absent.c")
+file(GLOB _core_adapters CONFIGURE_DEPENDS "${_src}/adapters/*.c")
+set(_sources src/xxsym_core.c src/xxsym_target.c src/ctype/xxsym_ctype.c ${_core_query} ${_core_adapters}
+    src/query/symtab/xxsym_native.c src/query/dwarf/xxsym_location.c)
+set(_backend_defs)
+# Shared by several backends: ELF/Mach-O/COFF/PE image metadata (xxfclib query readers).
+if(XXSYMBOLS_WITH_PDB OR XXSYMBOLS_WITH_DWARF OR XXSYMBOLS_WITH_SYMTAB OR XXSYMBOLS_WITH_UNWIND)
+    list(APPEND _sources src/query/symtab/xxsym_native_image.c)
+    list(APPEND _backend_defs XXSYMBOLS_WITH_NATIVE_IMAGE)
+endif()
+# Shared by PDB and DWARF: the C header writer of the ctype model.
+if(XXSYMBOLS_WITH_PDB OR XXSYMBOLS_WITH_DWARF)
+    list(APPEND _sources src/ctype/xxsym_ctype_header.c)
+endif()
+# The ripper session (xxsym_session.h) opens PDB and DWARF files alike.
+if(XXSYMBOLS_WITH_PDB AND XXSYMBOLS_WITH_DWARF)
+    list(APPEND _sources src/xxsym_session.c)
+endif()
+if(XXSYMBOLS_WITH_PDB)
+    file(GLOB _pdb_query CONFIGURE_DEPENDS "${_src}/query/pdb/*.c")
+    list(APPEND _sources src/pdb/xxsym_pdb.c src/pdb/xxsym_pdb_qt.c src/pdb/xxsym_pdb_elem.c
+        src/pdb/xxsym_pdb_render.c src/pdb/xxsym_pdb_export.c src/pdb/xxsym_pdb_json.c
+        src/pdb/xxsym_pdb_tables.c src/pdb/xxsym_pdb_debug.c src/pdb/xxsym_pdb_compile.c src/pe/xxsym_pe.c ${_pdb_query})
+    list(APPEND _backend_defs XXSYMBOLS_WITH_PDB)
+endif()
+if(XXSYMBOLS_WITH_DWARF)
+    file(GLOB _dwarf_query CONFIGURE_DEPENDS "${_src}/query/dwarf/*.c")
+    list(REMOVE_ITEM _dwarf_query "${_src}/query/dwarf/xxsym_location.c")
+    list(APPEND _sources src/dwarf/xxsym_dwarf.c src/dwarf/xxsym_dwarf_ctype.c src/dwarf/xxsym_dwarf_export.c
+        src/dwarf/xxsym_dwarf_inspect.c ${_dwarf_query})
+    list(APPEND _backend_defs XXSYMBOLS_WITH_DWARF)
+else()
+    list(APPEND _sources src/query/xxsym_dwarf_absent.c) # no DWARF unit contexts for the location evaluator
+endif()
+if(XXSYMBOLS_WITH_SYMTAB)
+    file(GLOB _symtab_query CONFIGURE_DEPENDS "${_src}/query/symtab/*.c")
+    list(REMOVE_ITEM _symtab_query "${_src}/query/symtab/xxsym_native.c" "${_src}/query/symtab/xxsym_native_image.c")
+    list(APPEND _sources ${_symtab_query})
+    list(APPEND _backend_defs XXSYMBOLS_WITH_SYMTAB)
+endif()
+if(XXSYMBOLS_WITH_PORTABLE_PDB)
+    file(GLOB _portable_query CONFIGURE_DEPENDS "${_src}/query/portable/*.c")
+    list(APPEND _sources ${_portable_query})
+    list(APPEND _backend_defs XXSYMBOLS_WITH_PORTABLE_PDB)
+endif()
+if(XXSYMBOLS_WITH_UNWIND)
+    file(GLOB _unwind_sources CONFIGURE_DEPENDS "${_src}/unwind/*.c")
+    list(APPEND _sources ${_unwind_sources})
+    list(APPEND _backend_defs XXSYMBOLS_WITH_UNWIND)
+else()
+    list(APPEND _sources src/query/xxsym_unwind_absent.c) # the unwind API answers NOT_IMPLEMENTED
+endif()
 if(XXSYMBOLS_WITH_PYTHON)
-    file(GLOB _pyc_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/pyc/*.c")
+    file(GLOB _pyc_sources CONFIGURE_DEPENDS "${_src}/pyc/*.c")
     list(APPEND _sources ${_pyc_sources})
 endif()
+# Installed include/xxsymbols/xxsym_config.h: XXSYMBOLS_HAS_<backend> 1/0 for consumers.
+foreach(_backend PDB DWARF SYMTAB PORTABLE_PDB UNWIND PYTHON NET)
+    if(XXSYMBOLS_WITH_${_backend})
+        set(XXSYMBOLS_HAS_${_backend} 1)
+    else()
+        set(XXSYMBOLS_HAS_${_backend} 0)
+    endif()
+endforeach()
+configure_file(cmake/xxsym_config.h.in "${CMAKE_CURRENT_BINARY_DIR}/include/xxsymbols/xxsym_config.h" @ONLY)
 set(XXSYMBOLS_XXDEMANGLE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xxdemangle" CACHE PATH "xxdemangle source")
 if(NOT TARGET xxdemangle::xxdemangle)
     function(xxsymbols_add_demangle)
@@ -112,11 +186,6 @@ if(NOT TARGET xxdemangle::xxdemangle)
     endfunction()
     xxsymbols_add_demangle()
 endif()
-foreach(_source src/xxsym_target.c src/dwarf/xxsym_dwarf.c src/dwarf/xxsym_dwarf_inspect.c src/xxsym_session.c)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_source}")
-        list(APPEND _sources ${_source})
-    endif()
-endforeach()
 function(xxsymbols_warnings target)
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /WX /utf-8)
@@ -131,9 +200,11 @@ function(xxsymbols_configure target)
     set_target_properties(${target} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
         POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR})
     target_include_directories(${target} PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}> PRIVATE src/pdb)
     target_compile_definitions(${target} PRIVATE XXSYMBOLS_BUILDING_LIBRARY
         CPDBRIPPER_VERSION_STRING="${XXSYMBOLS_PDB_GENERATOR_VERSION}")
+    target_compile_definitions(${target} PRIVATE ${_backend_defs})
     get_target_property(_type ${target} TYPE)
     if(_type STREQUAL "STATIC_LIBRARY")
         target_compile_definitions(${target} PUBLIC XXSYMBOLS_STATIC)
@@ -155,6 +226,10 @@ function(xxsymbols_configure target)
     endif()
     set_target_properties(${target} PROPERTIES XXSYMBOLS_WITH_PYTHON "${XXSYMBOLS_WITH_PYTHON}")
     set_property(TARGET ${target} APPEND PROPERTY EXPORT_PROPERTIES XXSYMBOLS_WITH_PYTHON)
+    foreach(_backend PDB DWARF SYMTAB PORTABLE_PDB UNWIND)
+        set_target_properties(${target} PROPERTIES XXSYMBOLS_WITH_${_backend} "${XXSYMBOLS_WITH_${_backend}}")
+        set_property(TARGET ${target} APPEND PROPERTY EXPORT_PROPERTIES XXSYMBOLS_WITH_${_backend})
+    endforeach()
     xxsymbols_warnings(${target})
 endfunction()
 add_library(xxsymbols)
@@ -181,6 +256,10 @@ if(XXSYMBOLS_BUILD_TESTS)
 endif()
 option(XXSYMBOLS_BUILD_FRONTENDS "Build both ripper frontends and offline gate tools in one tree" OFF)
 if(XXSYMBOLS_BUILD_FRONTENDS)
+    if(NOT XXSYMBOLS_WITH_PDB OR NOT XXSYMBOLS_WITH_DWARF)
+        message(FATAL_ERROR "XXSYMBOLS_BUILD_FRONTENDS (CPDBRipper and CDWARFRipper) requires XXSYMBOLS_WITH_PDB and "
+            "XXSYMBOLS_WITH_DWARF")
+    endif()
     add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../CDWARFRipper/tools/build-suite" integration)
 endif()
 # Test-only: swaps xxfclib's allocator for tests/oom/memory.c; use a separate build folder.
@@ -193,6 +272,8 @@ if(XXSYMBOLS_INSTALL)
     install(TARGETS ${_targets} EXPORT xxsymbolsTargets
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
     install(DIRECTORY include/xxsymbols DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/include/xxsymbols/xxsym_config.h"
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xxsymbols)
     install(FILES LICENSE README.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
     install(FILES docs/BUILD.md docs/QUERY_API.md DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs)
     install(EXPORT xxsymbolsTargets NAMESPACE xxsymbols:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/xxsymbols)

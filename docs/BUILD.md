@@ -82,3 +82,88 @@ a Windows DLL; the find modules also search beside the library and in `bin`/`lib
 Use `XXFCLIB_USE_STATIC_LIBS=ON` or `XXNETLIB_USE_STATIC_LIBS=ON` for ambiguous Windows
 static `.lib` archives. A missing DLL or a MinGW `.dll.a` import library alone does
 not imply static linkage. Prefer dependency package targets when available.
+
+## Backends
+
+Each query backend is a CMake option, all ON by default. A default build is
+identical to one without these options (same sources, exports and answers).
+
+| Option | Compiles | Public API that goes with it |
+|---|---|---|
+| `XXSYMBOLS_WITH_PDB` | `src/pdb`, `src/pe`, `src/query/pdb` | PDB provider (`XXSYM_SOURCE_PDB`), `xxsym_pdb.h`, `xxsym_pdb_debug.h`, `xxsym_pe.h` (PE->PDB lookup) |
+| `XXSYMBOLS_WITH_DWARF` | `src/dwarf`, `src/query/dwarf` (not `xxsym_location.c`) | DWARF provider (`XXSYM_SOURCE_DWARF`), `xxsym_dwarf.h`, `xxsym_dwarf_ctype.h`, `xxsym_dwarf_export.h`, `xxsym_dwarf_inspect.h` |
+| `XXSYMBOLS_WITH_SYMTAB` | `src/query/symtab` (not the shared files below) | ELF/Mach-O/COFF/PE symbol-table provider (`XXSYM_SOURCE_SYMTAB`) |
+| `XXSYMBOLS_WITH_PORTABLE_PDB` | `src/query/portable` | Portable PDB provider (`XXSYM_SOURCE_PORTABLE_PDB`) |
+| `XXSYMBOLS_WITH_UNWIND` | `src/unwind` | unwind provider (`XXSYM_SOURCE_UNWIND`) and frame stepping |
+| `XXSYMBOLS_WITH_PYTHON` | `src/pyc` (+ xxbyte) | `.pyc` provider (`XXSYM_SOURCE_PYC`) |
+
+Shared code is compiled with the backends that use it:
+
+* Core, always: the dispatcher and query API (`src/query/*.c`: `xxsym_query.h`,
+  `xxsym_location.h`, `xxsym_unwind.h`, `xxsym_regs.h`, `xxsym_sizes.h`, sized
+  and `_ex` entry points, section tables, input image), the native record store
+  every provider fills (`src/query/symtab/xxsym_native.c`), the location
+  evaluator (`src/query/dwarf/xxsym_location.c`), adapters (`src/adapters`,
+  `xxsym_adapters.h`), the ctype model (`xxsym_ctype.h`), `xxsym_target.h`,
+  `xxsym_version` and `xxsym_free` (`src/xxsym_core.c`).
+* ELF/Mach-O/COFF/PE image metadata (`src/query/symtab/xxsym_native_image.c`):
+  PDB, DWARF, SYMTAB or UNWIND.
+* The C header writer (`xxsym_ctype_header.h`): PDB or DWARF.
+* The ripper session (`xxsym_session.h`): PDB and DWARF.
+
+Rules, checked at configure time (an impossible combination fails, nothing is
+switched on silently):
+
+* At least one of the six provider options must be ON.
+* `XXSYMBOLS_WITH_NET` (symbol-server downloads of the PE->PDB lookup) requires
+  `XXSYMBOLS_WITH_PDB`; its default is OFF when PDB is OFF.
+* `XXSYMBOLS_BUILD_FRONTENDS` (CPDBRipper, CDWARFRipper) requires PDB and DWARF.
+* No backend requires another to build. At run time the DWARF provider answers
+  CFA-based locations through the unwind provider and a PE image finds its PDB
+  through the PDB provider: with that backend OFF those answers are
+  `XXSYM_E_NOT_IMPLEMENTED` / `XXSYM_E_UNAVAILABLE`, as for a module without the data.
+
+A backend that is OFF is absent: the dispatcher registers only compiled
+providers, so a module never gets that source (opening a file that only that
+source reads fails with `XXSYM_E_NOT_FOUND`, as for a file no provider
+recognizes; queries for that source answer as for any source the module lacks,
+mostly `XXSYM_E_NOT_IMPLEMENTED`). Source ids
+and `XXSYM_SOURCE_COUNT` do not change. Without UNWIND the unwind API is still
+exported and checks its arguments, then answers `XXSYM_E_NOT_IMPLEMENTED`;
+without DWARF the location evaluator evaluates expressions without a DWARF unit
+context; without native image metadata section tables answer
+`XXSYM_E_NOT_IMPLEMENTED`. Headers stay complete: the functions of a disabled
+backend are declared but not compiled or exported. Test the generated, installed
+`<xxsymbols/xxsym_config.h>` before calling them:
+
+```c
+#include <xxsymbols/xxsym_config.h>
+#if XXSYMBOLS_HAS_PDB
+    /* xxsym_pdb_*, xxsym_pe_* */
+#endif
+```
+
+It defines `XXSYMBOLS_HAS_PDB`, `_DWARF`, `_SYMTAB`, `_PORTABLE_PDB`, `_UNWIND`,
+`_PYTHON`, `_NET` (1 or 0), `XXSYMBOLS_HAS_CTYPE_HEADER` and
+`XXSYMBOLS_HAS_SESSION`. The package config sets the same `XXSYMBOLS_HAS_*`
+variables, and the targets carry `XXSYMBOLS_WITH_*` properties. Tests of a
+disabled backend are not registered.
+
+### Minimal Python-only build
+
+`-DXXSYMBOLS_WITH_PDB=OFF -DXXSYMBOLS_WITH_DWARF=OFF -DXXSYMBOLS_WITH_SYMTAB=OFF
+-DXXSYMBOLS_WITH_PORTABLE_PDB=OFF -DXXSYMBOLS_WITH_UNWIND=OFF` leaves the `.pyc`
+provider and the core. It needs none of xxfclib's PDB, DWARF, ELF, Mach-O or PE
+readers, nor its content detector: from xxfclib's focused profiles (`bytecode`,
+or `native_emul` with `XXFC_EMUL_READERS=none`) it needs only these extra
+sources:
+
+* `src/memory/xx_arena.c`, `src/memory/xx_mem_array.c`: the ctype model, the
+  native record store and the `.pyc` provider allocate from them;
+* `src/threads/xx_threads.c` and `src/threads/platforms/xx_threads_<os>.c`: the
+  adapters' and the demangler's locks.
+
+`tests/minimal-pyc-consumer` builds such a consumer over both profiles, resolves
+a function of the `.pyc` fixtures and checks the link map for reader objects
+(`-DXXSYMBOLS_TEST_MINIMAL_CONSUMER=ON` adds it as the tests
+`xxsymbols_minimal_pyc_consumer_bytecode` and `_core`).

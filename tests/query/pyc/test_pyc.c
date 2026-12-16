@@ -681,9 +681,15 @@ static int run_negative(const char *pyc_path, const char *text_path, const char 
     CHECK(xxsym_module_open_file(text_path, NULL, &m) == XXSYM_E_NOT_FOUND && !m);
     options.source_mask = XXSYM_SOURCE_BIT(XXSYM_SOURCE_PYC);
     CHECK(xxsym_module_open_file(pe_path, &options, &m) == XXSYM_E_NOT_FOUND && !m);
+#if defined(XXSYMBOLS_WITH_PDB) || defined(XXSYMBOLS_WITH_SYMTAB) || defined(XXSYMBOLS_WITH_UNWIND)
     CHECK(xxsym_module_open_file(pe_path, NULL, &m) == XXSYM_OK);
     CHECK(xxsym_module_get_info(m, &info) == XXSYM_OK && !(info.source_mask & XXSYM_SOURCE_BIT(XXSYM_SOURCE_PYC)));
     CHECK(xxsym_module_release(m) == XXSYM_OK);
+#else
+    /* No provider of this build (cmake/tests.cmake passes the backend definitions) reads a PE image. */
+    CHECK(xxsym_module_open_file(pe_path, NULL, &m) == XXSYM_E_NOT_FOUND && !m);
+    (void)info;
+#endif
     m = NULL;
     /* Recognized but malformed: truncated marshal data, truncated header. */
     {
