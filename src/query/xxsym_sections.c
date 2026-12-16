@@ -41,8 +41,8 @@ struct xxsym_sections
     section_ranges *ranges;
     bool symbols_attempted;
     xxsym_status symbols_status;
-    struct symbol_ids *ids[6];
-    size_t id_count[6];
+    struct symbol_ids *ids[7];
+    size_t id_count[7];
 };
 typedef struct symbol_ids { uint64_t native_id; xxsym_symbol_id id; } symbol_ids;
 static uint64_t read_value(const xxsym_sections *s, const uint8_t *p, unsigned n)
@@ -300,7 +300,7 @@ void xxsym_sections_close(xxsym_sections *s)
         s->ranges = ranges->next;
         free(ranges);
     }
-    for (i = 0; i < 6; ++i)
+    for (i = 0; i < 7; ++i)
         free(s->ids[i]);
     free(s->relocated);
     free(s->entries);
@@ -554,7 +554,7 @@ static xxsym_status original_symbol_id(xxsym_sections *s, xxsym_module *m,
     unsigned source = (unsigned)symbol->source;
     size_t lo = 0, hi, i;
     symbol->id = 0;
-    if (!original || !local || local > view->count || source >= 6)
+    if (!original || !local || local > view->count || source >= 7)
         return XXSYM_OK;
     native_id = view->records[local - 1].native_id;
     if (!s->ids[source] && original->count)

@@ -17,7 +17,7 @@ most that many bytes and stores the filled size (see "Inline frames").
 
 All `module_*` native query arguments, provider records and nested ranges use
 image-relative byte offsets (RVAs), including ELF and Mach-O. They are never
-file offsets. `rva = link_va - preferred_base`; load VA is `load_base + rva`,
+file offsets, except for CPython `.pyc` input (see "CPython .pyc provider"). `rva = link_va - preferred_base`; load VA is `load_base + rva`,
 with checked arithmetic. Ranges are half-open. Module rebasing changes one
 base in O(1). Lines returned directly also carry computed start/end load VAs;
 symbol results carry both RVA and VA. Nested borrowed function/inline records
@@ -1343,3 +1343,61 @@ absent, corrupt or oversized CU-only companions retain the successful raw-reader
 open and its exports; allocation failures and explicit cancellation still fail.
 
 No public xxsymbols layout, prototype, enum, ABI version or export changes.
+
+## CPython .pyc provider (round 8)
+
+`XXSYM_SOURCE_PYC` (6, appended to `xxsym_source`; bit `0x40`, included in the
+default `source_mask`, now `0x7e`) answers for CPython `.pyc` files. It is built
+when the CMake option `XXSYMBOLS_WITH_PYTHON` is ON (default when
+`../xxbyte/CMakeLists.txt` exists; cache path `XXSYMBOLS_XXBYTE_SOURCE_DIR`).
+xxbyte is a private static build dependency; consumers of an installed static
+xxsymbols built with it also `find_dependency(xxbyte CONFIG)` (install xxbyte
+from its own tree, as xxdemangle). With the option OFF the provider is absent
+and `.pyc` input has no provider.
+
+Recognition: a known magic number followed by `\r\n`. Other input is
+`NOT_FOUND`; a recognized file whose marshal data does not parse (truncated,
+wrong root object) is `BAD_FORMAT`, an unsupported code-object layout
+`UNSUPPORTED`. Parsing uses xxbyte's bounded reader: `max_input_bytes` bounds
+the file, `max_records` bounds code objects, symbols and line rows (`LIMIT`),
+cancellation is polled per code object.
+
+Address space: the file offset of the bytecode inside the `.pyc` (`co_code`'s
+first byte, counted from the first byte of the file; the same space as
+xxfclib's `xx_pyc` and radare2). `preferred_base` is 0, `image_size` the file
+size, machine `XXSYM_MACHINE_UNKNOWN`, `address_size` 4. Rebasing and spaces
+work as for any module (VA = load base + offset).
+
+Symbols: one `XXSYM_SYM_FUNCTION` per code object in dis order (module, then
+depth-first the code objects among `co_consts`); a shared code object listed
+again by the walk keeps its first entry. `rva` = bytecode offset, `size` =
+`len(co_code)`, one range `[rva, rva + size)`, `entry_rva` = `rva`.
+`name` and `qualified_name` are `co_qualname` (3.11+) or, before 3.11, the name
+CPython's compiler gives (`outer.<locals>.inner`, `Class.method`,
+`f.<locals>.<listcomp>`; names a parent declares `global` cannot be detected
+and keep the nested form); the module code object is `<module>`. `raw_name` is
+`co_name`; `demangled_name` is NULL. `resolve_name` matches qualified names
+first and falls back to `co_name` (an ambiguous bare name returns `AMBIGUOUS`
+with its count). The function record has no variables, scopes, frame or
+calling convention.
+
+Lines: rows come from `co_positions()` (3.11+) or `co_lines()` (3.6 to 3.10;
+2.7 `co_lnotab`), as decoded by xxbyte: consecutive entries with identical
+positions are merged, entries without a line (artificial instructions) have
+no row, a line 0 (3.12+ module `RESUME`) stays a row. `file` is `co_filename`,
+`line`/`line_end` and the columns are 1-based (`column = col_offset + 1`,
+`column_end = end_col_offset + 1`, zero when unknown, always before 3.11).
+`is_statement` is set on a row whose line differs from the previous row of
+its code object. `next_step_line` returns the next statement row of the same
+code object, also across artificial instructions. Releases whose line table
+xxbyte does not decode (before 3.6 except 2.7) have symbols only.
+
+`resolve_address`, `resolve_name`, `enum_symbols`, `enum_aliases`,
+`addr_to_line`, `enum_lines`, `line_to_addrs`, `next_step_line`,
+`get_func_at`, `get_func_by_id`, `get_frame_func` and the inline queries (one
+physical frame) work as for native providers, including filters, limits and
+cancellation. Types (`get_type`, `get_ctype_db`, `unwrap_type`, `type_size`,
+`format_type_name`), IL queries, unwind and variable locations return
+`NOT_IMPLEMENTED`; section-qualified queries see no section table.
+Fixtures: `tests/query/pyc` (`make_oracle.py` compiles `fixture.py` with each
+CPython and records its walk, `co_lines()` and `co_positions()`).

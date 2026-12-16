@@ -7,7 +7,7 @@
 typedef struct xxsym_input_stats
 {
     size_t file_reads, device_reads, memory_copies, cache_hits;
-    size_t owned_bytes, image_count, provider_opens[6];
+    size_t owned_bytes, image_count, provider_opens[7];
     size_t raw_images, peak_raw_images;
 } xxsym_input_stats;
 

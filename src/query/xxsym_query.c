@@ -13,7 +13,7 @@
 #include <windows.h>
 #endif
 
-#define SOURCE_COUNT 6u
+#define SOURCE_COUNT 7u
 #define MAX_MAPPINGS 65536u
 typedef struct inline_instance_entry
 {
@@ -118,7 +118,7 @@ xxsym_status xxsym_module_default_options(xxsym_module_options *o)
     o->enable_demangle = true;
     o->enable_symtab_fallback = true;
     o->merge_symtab_gaps = true;
-    o->source_mask = 0x3eu;
+    o->source_mask = 0x7eu;
     o->max_input_bytes = 512u * 1024u * 1024u;
     o->max_records = 1000000u;
     o->max_expression_operations = 100000u;
@@ -278,7 +278,11 @@ static xxsym_status open_input(const xxsym_backend_input *input, const xxsym_mod
     size_t i;
     static const xxsym_backend_open_fn factories[] = {xxsym_pdb_query_open, xxsym_dwarf_query_open,
                                                       xxsym_symtab_query_open, xxsym_portable_query_open,
-                                                      xxsym_unwind_query_open};
+                                                      xxsym_unwind_query_open
+#ifdef XXSYMBOLS_WITH_PYTHON
+                                                      , xxsym_pyc_query_open
+#endif
+    };
     if (!out)
         return XXSYM_E_INVALID_ARGUMENT;
     *out = NULL;

@@ -26,6 +26,12 @@ are `XXSYMBOLS_XXNETLIB_SOURCE_DIR` and `XXSYMBOLS_XXNETLIB_TARGET`.
 `CPDBRIPPER_WITH_NET` supplies this option when CPDBRipper adds xxsymbols.
 Building network support performs no network access; online tests are opt-in.
 
+`XXSYMBOLS_WITH_PYTHON` (default ON when `../xxbyte/CMakeLists.txt` exists; source
+override `XXSYMBOLS_XXBYTE_SOURCE_DIR`, or an existing `xxbyte::xxbyte` target)
+builds the CPython `.pyc` query provider (`src/pyc`). xxbyte is added as a
+private static library with only its Python family, without its tests, CLI or
+install rules. OFF removes the provider; `.pyc` input then has no provider.
+
 `XXSYMBOLS_BUILD_TESTS` and `XXSYMBOLS_INSTALL` default on for a standalone
 build and off for a subdirectory. Fault-injection tests compile only the moved
 adapter/model/writer and generic allocation infrastructure directly; format
@@ -51,7 +57,9 @@ and the test list are unchanged.
 
 Installation exports the library targets and headers plus a package config:
 `find_package(xxsymbols CONFIG REQUIRED)` and link `xxsymbols::xxsymbols`.
-The config finds xxfclib, xxdemangle and, when enabled, xxnetlib. Install or provide these
+The config finds xxfclib, xxdemangle and, when enabled, xxnetlib. With `XXSYMBOLS_WITH_PYTHON`, the
+xxbyte archive built here is installed as `xxsymbols_xxbyte` and imported as `xxbyte::xxbyte` for static
+consumers unless an xxbyte package is found. Install or provide these
 dependencies on the consumer's `CMAKE_PREFIX_PATH`.
 The source build uses sibling `xxdemangle` by default; override it with
 `XXSYMBOLS_XXDEMANGLE_SOURCE_DIR`, or supply an existing `xxdemangle::xxdemangle`

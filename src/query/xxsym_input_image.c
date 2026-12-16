@@ -348,7 +348,7 @@ void xxsym_input_get_stats(const xxsym_input_image *image, xxsym_input_stats *ou
 
 void xxsym_input_provider_open(xxsym_input_image *image, unsigned source)
 {
-    if (image && source < 6)
+    if (image && source < 7)
         ++image->set->stats.provider_opens[source];
 }
 

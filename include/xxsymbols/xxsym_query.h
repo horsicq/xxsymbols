@@ -26,7 +26,9 @@ typedef enum xxsym_calling_convention {
 } xxsym_calling_convention;
 typedef enum xxsym_source {
     XXSYM_SOURCE_NONE = 0, XXSYM_SOURCE_PDB = 1, XXSYM_SOURCE_DWARF = 2,
-    XXSYM_SOURCE_SYMTAB = 3, XXSYM_SOURCE_PORTABLE_PDB = 4, XXSYM_SOURCE_UNWIND = 5
+    XXSYM_SOURCE_SYMTAB = 3, XXSYM_SOURCE_PORTABLE_PDB = 4, XXSYM_SOURCE_UNWIND = 5,
+    /* CPython .pyc code objects (appended); addresses are bytecode file offsets */
+    XXSYM_SOURCE_PYC = 6
 } xxsym_source;
 #define XXSYM_SOURCE_BIT(source) (1u << (unsigned)(source))
 /* IDs are stable for a module lifetime. Top byte = source; low 56 bits =

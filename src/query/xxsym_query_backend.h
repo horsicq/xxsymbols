@@ -83,6 +83,8 @@ xxsym_status xxsym_dwarf_query_open(const xxsym_backend_input *, const xxsym_mod
 xxsym_status xxsym_symtab_query_open(const xxsym_backend_input *, const xxsym_module_options *, xxsym_backend *);
 xxsym_status xxsym_portable_query_open(const xxsym_backend_input *, const xxsym_module_options *, xxsym_backend *);
 xxsym_status xxsym_unwind_query_open(const xxsym_backend_input *, const xxsym_module_options *, xxsym_backend *);
+/* src/pyc, built with XXSYMBOLS_WITH_PYTHON (xxbyte); absent otherwise. */
+xxsym_status xxsym_pyc_query_open(const xxsym_backend_input *, const xxsym_module_options *, xxsym_backend *);
 /* Transfers backend ownership on OK only; metadata validated and merged.
  * Internal extension/test hook. Public modules remain opaque. */
 xxsym_status xxsym_query_attach_backend(xxsym_module *, const xxsym_backend *);

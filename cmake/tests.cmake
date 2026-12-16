@@ -991,3 +991,31 @@ if(Python3_Interpreter_FOUND AND XXSYMBOLS_TEST_CLANG)
         set_tests_properties(xxsymbols_dwarf_addrx PROPERTIES ENVIRONMENT "XXSYMBOLS_ADDRX_OOM=1")
     endif()
 endif()
+
+# Round 8: CPython .pyc provider (src/pyc). Fixtures and oracles are real
+# compiler output committed with tests/query/pyc/make_oracle.py; no Python
+# is needed at test time.
+if(XXSYMBOLS_WITH_PYTHON)
+    add_executable(xxsymbols_pyc tests/query/pyc/test_pyc.c)
+    target_link_libraries(xxsymbols_pyc PRIVATE ${_test_library} xxbyte::xxbyte)
+    xxsymbols_warnings(xxsymbols_pyc)
+    if(WIN32)
+        add_custom_command(TARGET xxsymbols_pyc POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:xxsymbols_pyc>
+                $<TARGET_FILE_DIR:xxsymbols_pyc> COMMAND_EXPAND_LISTS)
+    endif()
+    set(_pyc_dir "${CMAKE_CURRENT_SOURCE_DIR}/tests/query/pyc")
+    foreach(_pyc_release 310 311 312 313)
+        add_test(NAME xxsymbols_pyc_${_pyc_release} COMMAND xxsymbols_pyc check
+            "${_pyc_dir}/fixture.cpython-${_pyc_release}.oracle.txt" "${_pyc_dir}/fixture.cpython-${_pyc_release}.pyc")
+    endforeach()
+    add_test(NAME xxsymbols_pyc_negative COMMAND xxsymbols_pyc negative "${_pyc_dir}/fixture.cpython-313.pyc"
+        "${_pyc_dir}/fixture.py" $<TARGET_FILE:xxsymbols_pyc>)
+    if(XXSYMBOLS_OOM_TESTS)
+        target_compile_definitions(xxsymbols_pyc PRIVATE PYC_OOM)
+        foreach(_pyc_release 310 313)
+            add_test(NAME xxsymbols_pyc_oom_${_pyc_release} COMMAND xxsymbols_pyc oom
+                "${_pyc_dir}/fixture.cpython-${_pyc_release}.pyc")
+        endforeach()
+    endif()
+endif()
