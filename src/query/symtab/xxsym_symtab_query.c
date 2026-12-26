@@ -217,6 +217,7 @@ xxsym_status xxsym_symtab_query_open(const xxsym_backend_input *in, const xxsym_
                     uint64_t address;
                     uint64_t lo = 0;
                     uint64_t hi = pe.size_of_image;
+                    uint32_t kind = XXSYM_SYM_EXPORT | XXSYM_SYM_PUBLIC;
                     uint16_t k;
                     if (!x)
                     {
@@ -239,10 +240,23 @@ xxsym_status xxsym_symtab_query_open(const xxsym_backend_input *in, const xxsym_
                         {
                             lo = sec->virtual_address;
                             hi = lo + sec->virtual_size;
+                            if (sec->characteristics & UINT32_C(0x20000000))
+                            {
+                                uint16_t machine = xx_pe_get_machine(&pe);
+                                kind |= XXSYM_SYM_FUNCTION;
+                                /* Thumb function pointers carry the ISA tag in bit zero.
+                                 * Symbols refer to instruction bytes, not callable pointers. */
+                                if ((machine == 0x1c4u || machine == 0x1c2u) && address > lo)
+                                    address &= ~UINT64_C(1);
+                            }
+                            else
+                            {
+                                kind |= XXSYM_SYM_DATA;
+                            }
                             break;
                         }
                     }
-                    st = xxsym_s_add_symbol(s, x->name, XXSYM_SYM_EXPORT | XXSYM_SYM_PUBLIC, address, 0, lo, hi, x->ordinal, NULL);
+                    st = xxsym_s_add_symbol(s, x->name, kind, address, 0, lo, hi, x->ordinal, NULL);
                     if (st)
                     {
                         r = 100 + (int)st;
